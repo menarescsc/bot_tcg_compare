@@ -6,7 +6,7 @@
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     envVars:
-      - key: TELEGRAM_TOKEN
+      - key: "9188212153:AAH7JgPNy6gZSsyhwM_58XLCvhLjt7p0FXU"
         sync: false
-      - key: NROUTER_API_KEY
+      - key: "sk-nry-PZahz14Jj9ELWLJPzlD2m5aZoGnVKoEN0Jok2VrXr20"
         sync: false
