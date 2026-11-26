@@ -35,7 +35,11 @@ def health_check():
 def iniciar_servidor_web():
     app_web.run(host="0.0.0.0", port=PORT)
 
-def obtener_dolar_clp():
+def formato_clp(valor_usd: float, dolar: float) -> str:
+    pesos = int(round(valor_usd * dolar))
+    return f"".replace(",", ".")
+
+def obtener_dolar_clp() -> float:
     try:
         r = requests.get("https://mindicador.cl/api/dolar", timeout=5)
         if r.status_code == 200 and r.text.strip():
@@ -55,7 +59,6 @@ def identificar_carta(contenido, es_imagen=False):
         buffer = BytesIO()
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        # Tupla: (modelo, desactivar_reasoning)
         modelos_candidatos = [
             ("google/gemma-4-26b-a4b-it:free", True),
             ("google/gemma-4-31b-it:free", True),
@@ -105,7 +108,7 @@ def identificar_carta(contenido, es_imagen=False):
             match = re.search(r"\{.*\}", texto, re.DOTALL)
             if match:
                 return json.loads(match.group(0))
-            ultimo_error = ValueError(f"Sin JSON en {modelo}: '{texto[:60]}'")
+            ultimo_error = ValueError("No se pudo interpretar el formato de la carta.")
         except Exception as e:
             ultimo_error = e
             continue
@@ -117,6 +120,7 @@ def consultar_precios(info: dict) -> str:
     nombre = info.get("nombre", "").strip()
     numero = info.get("numero", "").strip()
     dolar = obtener_dolar_clp()
+    dolar_str = f"".replace(",", ".")
 
     if juego == "mtg":
         r = requests.get(f"https://api.scryfall.com/cards/named?fuzzy={requests.utils.quote(nombre)}", timeout=10)
@@ -126,14 +130,27 @@ def consultar_precios(info: dict) -> str:
             usd = float(p.get("usd") or 0)
             usd_foil = float(p.get("usd_foil") or 0)
             eur = p.get("eur") or "N/A"
-            return (
-                f"🃏 *{data.get('name')}* ({data.get('set_name')})\n"
-                f"🇺🇸 *TCGplayer:*\n"
-                f"  • Normal: ${usd:.2f} (~${int(usd * dolar):,} CLP)\n"
-                f"  • Foil: ${usd_foil:.2f} (~${int(usd_foil * dolar):,} CLP)\n"
-                f"🇪🇺 *Cardmarket:* €{eur}\n"
-                f"🔗 [Ver en Scryfall]({data.get('scryfall_uri')})"
-            )
+            
+            lineas = [
+                f"🃏 *{data.get('name')}*",
+                f"📦 _Edición:_ {data.get('set_name')} ({data.get('set', '').upper()})",
+                "",
+                "💰 *Valores de Mercado (TCGplayer):*"
+            ]
+            if usd > 0:
+                lineas.append(f"• *Normal:* *{formato_clp(usd, dolar)} CLP* (${usd:.2f} USD)")
+                lineas.append(f"  ↳ _Ref. Trade 80%:_ {formato_clp(usd * 0.8, dolar)} CLP")
+            if usd_foil > 0:
+                lineas.append(f"• *Foil:* *{formato_clp(usd_foil, dolar)} CLP* (${usd_foil:.2f} USD)")
+            if usd == 0 and usd_foil == 0:
+                lineas.append("• Sin precio USD listado para esta edición.")
+            lineas.extend([
+                f"🇪🇺 *Cardmarket:* €{eur}",
+                "",
+                f"💵 _Dólar ref.: {dolar_str} CLP_",
+                f"🔗 [Ver ficha completa en Scryfall]({data.get('scryfall_uri')})"
+            ])
+            return "\n".join(lineas)
 
     elif juego == "yugioh":
         r = requests.get(f"https://db.ygoprodeck.com/api/v7/cardinfo.php?fname={requests.utils.quote(nombre)}", timeout=10)
@@ -142,12 +159,20 @@ def consultar_precios(info: dict) -> str:
             p = carta["card_prices"][0]
             tcg = float(p.get("tcgplayer_price") or 0)
             ebay = float(p.get("ebay_price") or 0)
-            return (
-                f"🐉 *{carta['name']}*\n"
-                f"🇺🇸 *TCGplayer:* ${tcg:.2f} (~${int(tcg * dolar):,} CLP)\n"
-                f"🛒 *eBay:* ${ebay:.2f} (~${int(ebay * dolar):,} CLP)\n"
-                f"🇪🇺 *Cardmarket:* €{p.get('cardmarket_price', 'N/A')}"
-            )
+            
+            lineas = [
+                f"🐉 *{carta['name']}*",
+                f"🏷️ _Tipo:_ {carta.get('type', 'Carta Yu-Gi-Oh!')}",
+                "",
+                "💰 *Valores de Mercado:*",
+                f"• *TCGplayer:* *{formato_clp(tcg, dolar)} CLP* (${tcg:.2f} USD)",
+                f"  ↳ _Ref. Trade 80%:_ {formato_clp(tcg * 0.8, dolar)} CLP",
+                f"• *eBay:* *{formato_clp(ebay, dolar)} CLP* (${ebay:.2f} USD)",
+                f"🇪🇺 *Cardmarket:* €{p.get('cardmarket_price', 'N/A')}",
+                "",
+                f"💵 _Dólar ref.: {dolar_str} CLP_"
+            ]
+            return "\n".join(lineas)
 
     elif juego == "pokemon":
         try:
@@ -168,43 +193,72 @@ def consultar_precios(info: dict) -> str:
                         pricing = carta.get("pricing", {})
                         tcg = pricing.get("tcgplayer", {})
                         cm = pricing.get("cardmarket", {})
+                        
+                        nombres_variantes = {
+                            "normal": "Normal",
+                            "holofoil": "Holofoil ✨",
+                            "reverse-holofoil": "Reverse Holo",
+                            "1st-edition-holofoil": "1st Edition Holo 🌟",
+                            "unlimited-holofoil": "Unlimited Holo"
+                        }
 
-                        lineas = [f"⚡ *{carta.get('name')}* ({carta.get('set', {}).get('name', 'Set')} - {carta.get('localId')})"]
+                        lineas = [
+                            f"⚡ *{carta.get('name')}*",
+                            f"📦 _Set:_ {carta.get('set', {}).get('name', 'Desconocido')} (#{carta.get('localId')})",
+                            "",
+                            "💰 *Valores de Mercado (TCGplayer):*"
+                        ]
+                        tiene_precios = False
                         for variante, vals in tcg.items():
                             if isinstance(vals, dict):
                                 market = float(vals.get("marketPrice") or vals.get("midPrice") or 0)
                                 low = float(vals.get("lowPrice") or 0)
                                 if market > 0:
-                                    lineas.append(
-                                        f"🇺🇸 *TCGplayer ({variante}):* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}"
-                                    )
+                                    tiene_precios = True
+                                    etiqueta = nombres_variantes.get(variante, variante.replace("-", " ").title())
+                                    lineas.append(f"• *{etiqueta}:* *{formato_clp(market, dolar)} CLP* (${market:.2f} USD)")
+                                    lineas.append(f"  ↳ _Mínimo (Low):_ ${low:.2f} | _Trade 80%:_ {formato_clp(market * 0.8, dolar)} CLP")
+                        
                         if isinstance(cm, dict) and cm.get("trend"):
                             trend_eur = float(cm.get("trend") or 0)
                             if trend_eur > 0:
-                                lineas.append(f"🇪🇺 *Cardmarket Trend:* €{trend_eur:.2f}")
+                                tiene_precios = True
+                                lineas.append(f"🇪🇺 *Cardmarket (Trend):* €{trend_eur:.2f}")
 
-                        if len(lineas) > 1:
+                        if tiene_precios:
                             busqueda_url = requests.utils.quote(f"{carta.get('name')} {carta.get('localId')}".strip())
-                            lineas.append(f"🔗 [Ver en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})")
+                            lineas.extend([
+                                "",
+                                f"💵 _Dólar ref.: {dolar_str} CLP_",
+                                f"🔗 [Comparar publicaciones en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})"
+                            ])
                             return "\n".join(lineas)
         except Exception:
             pass
 
     busqueda_url = requests.utils.quote(f"{nombre} {numero}".strip())
+    etiqueta_num = f" (#{numero})" if numero else ""
     return (
-        f"🔍 *Carta detectada:* {nombre} ({juego.upper()})\n"
-        f"No encontré precios listados para esta edición exacta, pero puedes verlos aquí:\n"
-        f"👉 [Buscar en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})"
+        f"🔍 *Carta detectada:* {nombre}{etiqueta_num}\n"
+        f"🎮 *Juego:* {juego.upper()}\n\n"
+        f"ℹ️ Esta edición o juego aún no tiene cotización automática directa, pero puedes revisar su precio real al instante aquí:\n"
+        f"👉 [Ver precios en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})"
     )
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "👋 ¡Listo para tradear! Envíame el **nombre de una carta** o una **foto** y te daré los precios de mercado convertidos a CLP.",
-        parse_mode="Markdown"
+    mensaje_bienvenida = (
+        "👋 *¡Bienvenido a Bot TCG Compare!*\n\n"
+        "Consulta el valor de mercado de tus cartas en segundos y convertido a *pesos chilenos (CLP)*.\n\n"
+        "📌 *¿Cómo usarlo?*\n"
+        "• *Por texto:* Escribe el nombre y número de la carta _(ej: Charizard 4/102 o Lightning Bolt)_.\n"
+        "• *Por foto:* Envía una imagen clara y centrada de tu carta.\n\n"
+        "🃏 _Soporta Pokémon, Magic (MTG), Yu-Gi-Oh! y búsquedas directas para One Piece y Lorcana._"
     )
+    await update.message.reply_text(mensaje_bienvenida, parse_mode="Markdown")
 
 async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg_espera = await update.message.reply_text("⏳ Analizando carta y consultando mercado...")
+    texto_espera = "📸 _Escaneando imagen y buscando precios..._" if update.message.photo else "🔎 _Buscando carta en el mercado..._"
+    msg_espera = await update.message.reply_text(texto_espera, parse_mode="Markdown")
     try:
         if update.message.photo:
             foto = await update.message.photo[-1].get_file()
@@ -216,8 +270,14 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
-    except Exception as e:
-        await msg_espera.edit_text(f"❌ Error procesando la carta:\n{str(e)}", parse_mode="Markdown")
+    except Exception:
+        mensaje_error = (
+            "⚠️ *No pude identificar la carta en este intento.*\n\n"
+            "💡 *Consejos para lograrlo:*\n"
+            "• Si enviaste una foto, asegúrate de que tenga buena luz, sin reflejos sobre el nombre o el número inferior.\n"
+            "• Si escribiste el nombre, prueba agregando el código de colección _(ej: Pikachu 58/102)_."
+        )
+        await msg_espera.edit_text(mensaje_error, parse_mode="Markdown")
 
 def main():
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
