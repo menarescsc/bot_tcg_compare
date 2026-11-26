@@ -57,7 +57,12 @@ def identificar_carta(contenido, es_imagen=False):
         buffer = BytesIO()
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        modelo_activo = OPENROUTER_VISION_MODEL
+        modelos_candidatos = list(dict.fromkeys([
+            OPENROUTER_VISION_MODEL,
+            "qwen/qwen3-vl-32b-instruct:free",
+            "mistralai/mistral-small-3.1-24b-instruct:free",
+            "openrouter/free"
+        ]))
         messages = [
             {
                 "role": "user",
@@ -68,33 +73,39 @@ def identificar_carta(contenido, es_imagen=False):
             }
         ]
     else:
-        modelo_activo = OPENROUTER_TEXT_MODEL
+        modelos_candidatos = list(dict.fromkeys([
+            OPENROUTER_TEXT_MODEL,
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "mistralai/mistral-small-3.1-24b-instruct:free",
+            "openrouter/free"
+        ]))
         messages = [
             {"role": "system", "content": "Devuelve únicamente un objeto JSON válido sin bloques markdown ni explicaciones."},
             {"role": "user", "content": f"{prompt}\nCarta consultada: {contenido}"}
         ]
 
     ultimo_error = None
-    for _ in range(3):
-        response = client.chat.completions.create(
-            model=modelo_activo,
-            messages=messages,
-            temperature=0.1,
-            max_tokens=1000
-        )
-        msg = response.choices[0].message
-        texto = (msg.content or "").strip()
-        if not texto and hasattr(msg, "reasoning") and msg.reasoning:
-            texto = str(msg.reasoning).strip()
+    for modelo in modelos_candidatos:
+        try:
+            response = client.chat.completions.create(
+                model=modelo,
+                messages=messages,
+                temperature=0.1,
+                max_tokens=1500
+            )
+            msg = response.choices[0].message
+            texto = (msg.content or "").strip()
+            if not texto and hasattr(msg, "reasoning") and msg.reasoning:
+                texto = str(msg.reasoning).strip()
 
-        match = re.search(r"\{.*\}", texto, re.DOTALL)
-        if match:
-            try:
+            match = re.search(r"\{.*\}", texto, re.DOTALL)
+            if match:
                 return json.loads(match.group(0))
-            except json.JSONDecodeError as e:
-                ultimo_error = e
-        else:
-            ultimo_error = ValueError(f"Respuesta sin JSON ({response.model}): '{texto[:80]}'")
+            ultimo_error = ValueError(f"Respuesta sin JSON ({modelo}): '{texto[:80]}'")
+        except Exception as e:
+            # Si da 429 (saturado) o 404 (modelo no disponible), salta al siguiente candidato
+            ultimo_error = e
+            continue
 
     raise ultimo_error
 
@@ -150,7 +161,6 @@ def consultar_precios(info: dict) -> str:
             if r.status_code == 200 and r.text.strip():
                 data = r.json().get("data", [])
                 if data:
-                    # Prioriza la primera carta que tenga precios de TCGplayer disponibles
                     carta = next((c for c in data if c.get("tcgplayer", {}).get("prices")), data[0])
                     precios = carta.get("tcgplayer", {}).get("prices", {})
                     lineas = [f"⚡ *{carta['name']}* ({carta['set']['name']} - {carta.get('number')}/{carta['set']['printedTotal']})"]
@@ -201,7 +211,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
-    print("Agente TCG (OpenRouter) iniciado correctamente...")
+    print("Agente TCG (OpenRouter con Fallback) iniciado correctamente...")
     app.run_polling()
 
 if __name__ == "__main__":
