@@ -15,7 +15,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("NARAROUTER_API_KEY")
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or os.environ.get("NARAROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
-OPENROUTER_VISION_MODEL = os.environ.get("OPENROUTER_VISION_MODEL") or os.environ.get("NARAROUTER_VISION_MODEL") or "openrouter/free"
+OPENROUTER_VISION_MODEL = os.environ.get("OPENROUTER_VISION_MODEL") or os.environ.get("NARAROUTER_VISION_MODEL") or "google/gemma-4-26b-a4b-it:free"
 OPENROUTER_TEXT_MODEL = os.environ.get("OPENROUTER_TEXT_MODEL") or os.environ.get("NARAROUTER_TEXT_MODEL") or OPENROUTER_VISION_MODEL
 PORT = int(os.environ.get("PORT", 10000))
 
@@ -80,11 +80,10 @@ def identificar_carta(contenido, es_imagen=False):
             model=modelo_activo,
             messages=messages,
             temperature=0.1,
-            max_tokens=300
+            max_tokens=1000
         )
         msg = response.choices[0].message
         texto = (msg.content or "").strip()
-        # Si el modelo gratuito puso la respuesta en reasoning, la rescatamos
         if not texto and hasattr(msg, "reasoning") and msg.reasoning:
             texto = str(msg.reasoning).strip()
 
@@ -101,12 +100,12 @@ def identificar_carta(contenido, es_imagen=False):
 
 def consultar_precios(info: dict) -> str:
     juego = info.get("juego", "otro").lower()
-    nombre = info.get("nombre", "")
-    numero = info.get("numero", "")
+    nombre = info.get("nombre", "").strip()
+    numero = info.get("numero", "").strip()
     dolar = obtener_dolar_clp()
 
     if juego == "mtg":
-        r = requests.get(f"https://api.scryfall.com/cards/named?fuzzy={requests.utils.quote(nombre)}", timeout=8)
+        r = requests.get(f"https://api.scryfall.com/cards/named?fuzzy={requests.utils.quote(nombre)}", timeout=10)
         if r.status_code == 200 and r.text.strip():
             data = r.json()
             p = data.get("prices", {})
@@ -123,7 +122,7 @@ def consultar_precios(info: dict) -> str:
             )
 
     elif juego == "yugioh":
-        r = requests.get(f"https://db.ygoprodeck.com/api/v7/cardinfo.php?fname={requests.utils.quote(nombre)}", timeout=8)
+        r = requests.get(f"https://db.ygoprodeck.com/api/v7/cardinfo.php?fname={requests.utils.quote(nombre)}", timeout=10)
         if r.status_code == 200 and r.text.strip():
             carta = r.json()["data"][0]
             p = carta["card_prices"][0]
@@ -140,22 +139,31 @@ def consultar_precios(info: dict) -> str:
         query = f'name:"{nombre}"'
         if "/" in numero:
             num_limpio = numero.split("/")[0].lstrip("0")
-            query += f' number:{num_limpio}'
-        r = requests.get(f"https://api.pokemontcg.io/v2/cards?q={requests.utils.quote(query)}", timeout=10)
-        if r.status_code == 200 and r.text.strip():
-            data = r.json().get("data", [])
-            if data:
-                carta = data[0]
-                precios = carta.get("tcgplayer", {}).get("prices", {})
-                lineas = [f"⚡ *{carta['name']}* ({carta['set']['name']} - {carta.get('number')}/{carta['set']['printedTotal']})"]
-                for variante, valores in precios.items():
-                    market = float(valores.get("market") or 0)
-                    low = float(valores.get("low") or 0)
-                    if market > 0:
-                        lineas.append(f"• *{variante.capitalize()}:* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}")
-                if len(lineas) > 1:
-                    lineas.append(f"🔗 [Ver en TCGplayer]({carta.get('tcgplayer', {}).get('url', '')})")
-                    return "\n".join(lineas)
+            if num_limpio:
+                query += f' number:{num_limpio}'
+        url_pkmn = (
+            f"https://api.pokemontcg.io/v2/cards?q={requests.utils.quote(query)}"
+            f"&pageSize=5&orderBy=-set.releaseDate"
+        )
+        try:
+            r = requests.get(url_pkmn, timeout=15)
+            if r.status_code == 200 and r.text.strip():
+                data = r.json().get("data", [])
+                if data:
+                    # Prioriza la primera carta que tenga precios de TCGplayer disponibles
+                    carta = next((c for c in data if c.get("tcgplayer", {}).get("prices")), data[0])
+                    precios = carta.get("tcgplayer", {}).get("prices", {})
+                    lineas = [f"⚡ *{carta['name']}* ({carta['set']['name']} - {carta.get('number')}/{carta['set']['printedTotal']})"]
+                    for variante, valores in precios.items():
+                        market = float(valores.get("market") or 0)
+                        low = float(valores.get("low") or 0)
+                        if market > 0:
+                            lineas.append(f"• *{variante.capitalize()}:* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}")
+                    if len(lineas) > 1:
+                        lineas.append(f"🔗 [Ver en TCGplayer]({carta.get('tcgplayer', {}).get('url', '')})")
+                        return "\n".join(lineas)
+        except Exception:
+            pass
 
     busqueda_url = requests.utils.quote(f"{nombre} {numero}".strip())
     return (
