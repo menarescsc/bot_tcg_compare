@@ -15,8 +15,8 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("NARAROUTER_API_KEY")
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or os.environ.get("NARAROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
-OPENROUTER_TEXT_MODEL = os.environ.get("OPENROUTER_TEXT_MODEL") or os.environ.get("NARAROUTER_TEXT_MODEL") or "openrouter/free"
 OPENROUTER_VISION_MODEL = os.environ.get("OPENROUTER_VISION_MODEL") or os.environ.get("NARAROUTER_VISION_MODEL") or "openrouter/free"
+OPENROUTER_TEXT_MODEL = os.environ.get("OPENROUTER_TEXT_MODEL") or os.environ.get("NARAROUTER_TEXT_MODEL") or OPENROUTER_VISION_MODEL
 PORT = int(os.environ.get("PORT", 10000))
 
 client = OpenAI(
@@ -39,10 +39,12 @@ def iniciar_servidor_web():
 
 def obtener_dolar_clp():
     try:
-        r = requests.get("https://mindicador.cl/api/dolar", timeout=5).json()
-        return float(r["serie"][0]["valor"])
+        r = requests.get("https://mindicador.cl/api/dolar", timeout=5)
+        if r.status_code == 200 and r.text.strip():
+            return float(r.json()["serie"][0]["valor"])
     except Exception:
-        return 950.0
+        pass
+    return 950.0
 
 def identificar_carta(contenido, es_imagen=False):
     prompt = (
@@ -55,35 +57,37 @@ def identificar_carta(contenido, es_imagen=False):
         buffer = BytesIO()
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        
         modelo_activo = OPENROUTER_VISION_MODEL
         messages = [
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}
-                    }
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}}
                 ]
             }
         ]
     else:
         modelo_activo = OPENROUTER_TEXT_MODEL
         messages = [
-            {"role": "user", "content": f"{prompt}\nConsulta: {contenido}"}
+            {"role": "system", "content": "Devuelve únicamente un objeto JSON válido sin bloques markdown ni explicaciones."},
+            {"role": "user", "content": f"{prompt}\nCarta consultada: {contenido}"}
         ]
 
-    # Hasta 2 intentos por si openrouter/free enruta a un modelo gratuito saturado o con respuesta vacía
     ultimo_error = None
-    for _ in range(2):
+    for _ in range(3):
         response = client.chat.completions.create(
             model=modelo_activo,
             messages=messages,
-            temperature=0.1
+            temperature=0.1,
+            max_tokens=300
         )
-        texto = (response.choices[0].message.content or "").strip()
+        msg = response.choices[0].message
+        texto = (msg.content or "").strip()
+        # Si el modelo gratuito puso la respuesta en reasoning, la rescatamos
+        if not texto and hasattr(msg, "reasoning") and msg.reasoning:
+            texto = str(msg.reasoning).strip()
+
         match = re.search(r"\{.*\}", texto, re.DOTALL)
         if match:
             try:
@@ -91,7 +95,7 @@ def identificar_carta(contenido, es_imagen=False):
             except json.JSONDecodeError as e:
                 ultimo_error = e
         else:
-            ultimo_error = ValueError(f"El modelo ({response.model}) devolvió respuesta vacía o sin JSON: '{texto[:100]}'")
+            ultimo_error = ValueError(f"Respuesta sin JSON ({response.model}): '{texto[:80]}'")
 
     raise ultimo_error
 
@@ -102,8 +106,8 @@ def consultar_precios(info: dict) -> str:
     dolar = obtener_dolar_clp()
 
     if juego == "mtg":
-        r = requests.get(f"https://api.scryfall.com/cards/named?fuzzy={nombre}", timeout=8)
-        if r.status_code == 200:
+        r = requests.get(f"https://api.scryfall.com/cards/named?fuzzy={requests.utils.quote(nombre)}", timeout=8)
+        if r.status_code == 200 and r.text.strip():
             data = r.json()
             p = data.get("prices", {})
             usd = float(p.get("usd") or 0)
@@ -119,8 +123,8 @@ def consultar_precios(info: dict) -> str:
             )
 
     elif juego == "yugioh":
-        r = requests.get(f"https://db.ygoprodeck.com/api/v7/cardinfo.php?fname={nombre}", timeout=8)
-        if r.status_code == 200:
+        r = requests.get(f"https://db.ygoprodeck.com/api/v7/cardinfo.php?fname={requests.utils.quote(nombre)}", timeout=8)
+        if r.status_code == 200 and r.text.strip():
             carta = r.json()["data"][0]
             p = carta["card_prices"][0]
             tcg = float(p.get("tcgplayer_price") or 0)
@@ -137,20 +141,21 @@ def consultar_precios(info: dict) -> str:
         if "/" in numero:
             num_limpio = numero.split("/")[0].lstrip("0")
             query += f' number:{num_limpio}'
-        r = requests.get(f"https://api.pokemontcg.io/v2/cards?q={query}", timeout=10)
-        data = r.json().get("data", [])
-        if data:
-            carta = data[0]
-            precios = carta.get("tcgplayer", {}).get("prices", {})
-            lineas = [f"⚡ *{carta['name']}* ({carta['set']['name']} - {carta.get('number')}/{carta['set']['printedTotal']})"]
-            for variante, valores in precios.items():
-                market = float(valores.get("market") or 0)
-                low = float(valores.get("low") or 0)
-                if market > 0:
-                    lineas.append(f"• *{variante.capitalize()}:* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}")
-            if len(lineas) > 1:
-                lineas.append(f"🔗 [Ver en TCGplayer]({carta.get('tcgplayer', {}).get('url', '')})")
-                return "\n".join(lineas)
+        r = requests.get(f"https://api.pokemontcg.io/v2/cards?q={requests.utils.quote(query)}", timeout=10)
+        if r.status_code == 200 and r.text.strip():
+            data = r.json().get("data", [])
+            if data:
+                carta = data[0]
+                precios = carta.get("tcgplayer", {}).get("prices", {})
+                lineas = [f"⚡ *{carta['name']}* ({carta['set']['name']} - {carta.get('number')}/{carta['set']['printedTotal']})"]
+                for variante, valores in precios.items():
+                    market = float(valores.get("market") or 0)
+                    low = float(valores.get("low") or 0)
+                    if market > 0:
+                        lineas.append(f"• *{variante.capitalize()}:* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}")
+                if len(lineas) > 1:
+                    lineas.append(f"🔗 [Ver en TCGplayer]({carta.get('tcgplayer', {}).get('url', '')})")
+                    return "\n".join(lineas)
 
     busqueda_url = requests.utils.quote(f"{nombre} {numero}".strip())
     return (
@@ -179,14 +184,12 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
     except Exception as e:
-        await msg_espera.edit_text(f"❌ Error con OpenRouter:\n{str(e)}", parse_mode="Markdown")
+        await msg_espera.edit_text(f"❌ Error procesando la carta:\n{str(e)}", parse_mode="Markdown")
 
 def main():
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
-    
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
