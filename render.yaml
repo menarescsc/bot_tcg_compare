@@ -8,5 +8,5 @@
     envVars:
       - key: TELEGRAM_TOKEN
         sync: false
-      - key: GEMINI_API_KEY
+      - key: NROUTER_API_KEY
         sync: false

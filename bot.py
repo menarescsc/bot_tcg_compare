@@ -1,26 +1,32 @@
 ﻿import os
 import json
+import base64
 import asyncio
 import threading
 import requests
 from io import BytesIO
 from PIL import Image
 from flask import Flask
-from google import genai
+from openai import OpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 # Variables de entorno
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+NROUTER_API_KEY = os.environ.get("NROUTER_API_KEY")
 PORT = int(os.environ.get("PORT", 10000))
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+# Cliente conectado a nRouter (formato compatible con OpenAI)
+client = OpenAI(
+    base_url="https://api.nrouter.ai/v1",
+    api_key=NROUTER_API_KEY
+)
+
 app_web = Flask(__name__)
 
 @app_web.route("/")
 def health_check():
-    return "Bot TCG activo", 200
+    return "Bot TCG activo (nRouter)", 200
 
 def iniciar_servidor_web():
     app_web.run(host="0.0.0.0", port=PORT)
@@ -42,19 +48,42 @@ def identificar_carta(contenido, es_imagen=False):
       "numero": "código o número de colección si aparece (ej. 199/165 o LOB-001), sino vacío"
     }
     """
+    
     if es_imagen:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[contenido, prompt]
-        )
+        # Convertimos la imagen PIL a JPEG en base64
+        buffer = BytesIO()
+        contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
+        img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"}
+                    }
+                ]
+            }
+        ]
+        # Usamos un modelo multimodal rápido o nrouter/auto
+        modelo = "gemini-2.5-flash"
     else:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=f"{prompt}\nConsulta del usuario: {contenido}"
-        )
+        messages = [
+            {"role": "user", "content": f"{prompt}\nConsulta del usuario: {contenido}"}
+        ]
+        modelo = "nrouter/auto"
 
-    texto = response.text.replace("`json", "").replace("`", "").strip()
-    return json.loads(texto)
+    response = client.chat.completions.create(
+        model=modelo,
+        messages=messages,
+        temperature=0.1
+    )
+    
+    texto = response.choices[0].message.content
+    texto_limpio = texto.replace("`json", "").replace("`", "").strip()
+    return json.loads(texto_limpio)
 
 def consultar_precios(info: dict) -> str:
     juego = info.get("juego", "otro").lower()
@@ -127,7 +156,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg_espera = await update.message.reply_text("⏳ Analizando carta y consultando mercado...")
+    msg_espera = await update.message.reply_text("⏳ Analizando carta con nRouter y consultando mercado...")
     try:
         if update.message.photo:
             foto = await update.message.photo[-1].get_file()
@@ -140,18 +169,18 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
     except Exception as e:
-        await msg_espera.edit_text(f"❌ No pude procesar la carta. Intenta con una foto más clara o escribe el nombre en inglés.\nDetalle: {str(e)}", parse_mode="Markdown")
+        await msg_espera.edit_text(f"❌ No pude procesar la carta. Revisa tu clave o modelo en nRouter.\nDetalle: {str(e)}", parse_mode="Markdown")
 
 def main():
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
-
+    
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-
+    
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
-    print("Agente TCG iniciado correctamente...")
+    print("Agente TCG (nRouter) iniciado correctamente...")
     app.run_polling()
 
 if __name__ == "__main__":
