@@ -55,11 +55,12 @@ def identificar_carta(contenido, es_imagen=False):
         buffer = BytesIO()
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        # Tupla: (modelo, desactivar_reasoning)
         modelos_candidatos = [
-            "google/gemma-4-26b-a4b-it:free",
-            "google/gemma-4-31b-it:free",
-            "nvidia/nemotron-3.5-super-vl:free",
-            "openrouter/free"
+            ("google/gemma-4-26b-a4b-it:free", True),
+            ("google/gemma-4-31b-it:free", True),
+            ("qwen/qwen3-vl-32b-instruct:free", False),
+            ("openrouter/free", False)
         ]
         messages = [
             {
@@ -72,10 +73,11 @@ def identificar_carta(contenido, es_imagen=False):
         ]
     else:
         modelos_candidatos = [
-            "google/gemma-4-26b-a4b-it:free",
-            "google/gemma-4-31b-it:free",
-            "nvidia/nemotron-3-ultra:free",
-            "openrouter/free"
+            ("meta-llama/llama-3.3-70b-instruct:free", False),
+            ("mistralai/mistral-small-3.1-24b-instruct:free", False),
+            ("google/gemma-4-26b-a4b-it:free", True),
+            ("qwen/qwen3-32b:free", False),
+            ("openrouter/free", False)
         ]
         messages = [
             {"role": "system", "content": "Devuelve únicamente un objeto JSON válido sin explicaciones."},
@@ -83,15 +85,18 @@ def identificar_carta(contenido, es_imagen=False):
         ]
 
     ultimo_error = None
-    for modelo in modelos_candidatos:
+    for modelo, sin_reasoning in modelos_candidatos:
         try:
-            response = client.chat.completions.create(
-                model=modelo,
-                messages=messages,
-                temperature=0.1,
-                max_tokens=1500,
-                extra_body={"reasoning": {"effort": "none"}}
-            )
+            kwargs = {
+                "model": modelo,
+                "messages": messages,
+                "temperature": 0.1,
+                "max_tokens": 1500
+            }
+            if sin_reasoning:
+                kwargs["extra_body"] = {"reasoning": {"effort": "none"}}
+
+            response = client.chat.completions.create(**kwargs)
             msg = response.choices[0].message
             texto = (msg.content or "").strip()
             if not texto and hasattr(msg, "reasoning") and msg.reasoning:
