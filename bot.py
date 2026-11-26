@@ -11,13 +11,12 @@ from openai import OpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-# Variables de entorno
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 NROUTER_API_KEY = os.environ.get("NROUTER_API_KEY")
-NROUTER_MODEL = os.environ.get("NROUTER_MODEL", "nrouter/auto")
+NROUTER_TEXT_MODEL = os.environ.get("NROUTER_TEXT_MODEL", "nrouter/auto")
+NROUTER_VISION_MODEL = os.environ.get("NROUTER_VISION_MODEL", "gpt-4o-mini")
 PORT = int(os.environ.get("PORT", 10000))
 
-# Cliente conectado a nRouter (formato compatible con OpenAI)
 client = OpenAI(
     base_url="https://api.nrouter.ai/v1",
     api_key=NROUTER_API_KEY
@@ -41,7 +40,7 @@ def obtener_dolar_clp():
 
 def identificar_carta(contenido, es_imagen=False):
     prompt = """
-    Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta.
+    Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta de la imagen o texto.
     Responde ÚNICAMENTE con un objeto JSON válido (sin bloques markdown) con estas claves:
     {
       "juego": "mtg" | "pokemon" | "yugioh" | "onepiece" | "lorcana" | "otro",
@@ -55,6 +54,7 @@ def identificar_carta(contenido, es_imagen=False):
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
         
+        modelo_activo = NROUTER_VISION_MODEL
         messages = [
             {
                 "role": "user",
@@ -68,12 +68,13 @@ def identificar_carta(contenido, es_imagen=False):
             }
         ]
     else:
+        modelo_activo = NROUTER_TEXT_MODEL
         messages = [
             {"role": "user", "content": f"{prompt}\nConsulta del usuario: {contenido}"}
         ]
 
     response = client.chat.completions.create(
-        model=NROUTER_MODEL,
+        model=modelo_activo,
         messages=messages,
         temperature=0.1
     )
@@ -166,7 +167,7 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
     except Exception as e:
-        await msg_espera.edit_text(f"❌ No pude procesar la carta. Revisa tu clave o modelo en nRouter.\nDetalle: {str(e)}", parse_mode="Markdown")
+        await msg_espera.edit_text(f"❌ Error procesando la carta ({NROUTER_VISION_MODEL}):\n{str(e)}", parse_mode="Markdown")
 
 def main():
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
@@ -177,7 +178,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
-    print("Agente TCG (nRouter) iniciado correctamente...")
+    print("Agente TCG (nRouter Vision + Text) iniciado...")
     app.run_polling()
 
 if __name__ == "__main__":
