@@ -14,6 +14,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 # Variables de entorno
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 NROUTER_API_KEY = os.environ.get("NROUTER_API_KEY")
+NROUTER_MODEL = os.environ.get("NROUTER_MODEL", "nrouter/auto")
 PORT = int(os.environ.get("PORT", 10000))
 
 # Cliente conectado a nRouter (formato compatible con OpenAI)
@@ -50,7 +51,6 @@ def identificar_carta(contenido, es_imagen=False):
     """
     
     if es_imagen:
-        # Convertimos la imagen PIL a JPEG en base64
         buffer = BytesIO()
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
@@ -67,16 +67,13 @@ def identificar_carta(contenido, es_imagen=False):
                 ]
             }
         ]
-        # Usamos un modelo multimodal rápido o nrouter/auto
-        modelo = "gemini-2.5-flash"
     else:
         messages = [
             {"role": "user", "content": f"{prompt}\nConsulta del usuario: {contenido}"}
         ]
-        modelo = "nrouter/auto"
 
     response = client.chat.completions.create(
-        model=modelo,
+        model=NROUTER_MODEL,
         messages=messages,
         temperature=0.1
     )
