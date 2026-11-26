@@ -1,5 +1,6 @@
-import os
+﻿import os
 import json
+import asyncio
 import threading
 import requests
 from io import BytesIO
@@ -17,7 +18,6 @@ PORT = int(os.environ.get("PORT", 10000))
 client = genai.Client(api_key=GEMINI_API_KEY)
 app_web = Flask(__name__)
 
-# Endpoint para mantener el servicio activo con UptimeRobot
 @app_web.route("/")
 def health_check():
     return "Bot TCG activo", 200
@@ -30,7 +30,7 @@ def obtener_dolar_clp():
         r = requests.get("https://mindicador.cl/api/dolar", timeout=5).json()
         return float(r["serie"][0]["valor"])
     except Exception:
-        return 950.0  # Valor de respaldo si falla la API
+        return 950.0
 
 def identificar_carta(contenido, es_imagen=False):
     prompt = """
@@ -52,8 +52,8 @@ def identificar_carta(contenido, es_imagen=False):
             model="gemini-2.5-flash",
             contents=f"{prompt}\nConsulta del usuario: {contenido}"
         )
-    
-    texto = response.text.replace("```json", "").replace("```", "").strip()
+
+    texto = response.text.replace("`json", "").replace("`", "").strip()
     return json.loads(texto)
 
 def consultar_precios(info: dict) -> str:
@@ -73,9 +73,9 @@ def consultar_precios(info: dict) -> str:
             return (
                 f"🃏 *{data.get('name')}* ({data.get('set_name')})\n"
                 f"🇺🇸 *TCGplayer:*\n"
-                f"  • Normal: `${usd:.2f}` (~`${int(usd * dolar):,}` CLP)\n"
-                f"  • Foil: `${usd_foil:.2f}` (~`${int(usd_foil * dolar):,}` CLP)\n"
-                f"🇪🇺 *Cardmarket:* `€{eur}`\n"
+                f"  • Normal: ${usd:.2f} (~${int(usd * dolar):,} CLP)\n"
+                f"  • Foil: ${usd_foil:.2f} (~${int(usd_foil * dolar):,} CLP)\n"
+                f"🇪🇺 *Cardmarket:* €{eur}\n"
                 f"🔗 [Ver en Scryfall]({data.get('scryfall_uri')})"
             )
 
@@ -88,9 +88,9 @@ def consultar_precios(info: dict) -> str:
             ebay = float(p.get("ebay_price") or 0)
             return (
                 f"🐉 *{carta['name']}*\n"
-                f"🇺🇸 *TCGplayer:* `${tcg:.2f}` (~`${int(tcg * dolar):,}` CLP)\n"
-                f"🛒 *eBay:* `${ebay:.2f}` (~`${int(ebay * dolar):,}` CLP)\n"
-                f"🇪🇺 *Cardmarket:* `€{p.get('cardmarket_price', 'N/A')}`"
+                f"🇺🇸 *TCGplayer:* ${tcg:.2f} (~${int(tcg * dolar):,} CLP)\n"
+                f"🛒 *eBay:* ${ebay:.2f} (~${int(ebay * dolar):,} CLP)\n"
+                f"🇪🇺 *Cardmarket:* €{p.get('cardmarket_price', 'N/A')}"
             )
 
     elif juego == "pokemon":
@@ -108,12 +108,11 @@ def consultar_precios(info: dict) -> str:
                 market = float(valores.get("market") or 0)
                 low = float(valores.get("low") or 0)
                 if market > 0:
-                    lineas.append(f"• *{variante.capitalize()}:* Market `${market:.2f}` (~`${int(market * dolar):,}` CLP) | Low `${low:.2f}`")
+                    lineas.append(f"• *{variante.capitalize()}:* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}")
             if len(lineas) > 1:
                 lineas.append(f"🔗 [Ver en TCGplayer]({carta.get('tcgplayer', {}).get('url', '')})")
                 return "\n".join(lineas)
 
-    # Respaldo para otros juegos (One Piece, Lorcana, etc.) o cartas no halladas
     busqueda_url = requests.utils.quote(f"{nombre} {numero}".strip())
     return (
         f"🔍 *Carta detectada:* {nombre} ({juego.upper()})\n"
@@ -141,13 +140,14 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
     except Exception as e:
-        await msg_espera.edit_text(f"❌ No pude procesar la carta. Intenta con una foto más clara o escribe el nombre en inglés.\nDetalle: `{str(e)}`", parse_mode="Markdown")
+        await msg_espera.edit_text(f"❌ No pude procesar la carta. Intenta con una foto más clara o escribe el nombre en inglés.\nDetalle: {str(e)}", parse_mode="Markdown")
 
 def main():
-    # Inicia el servidor web en un hilo separado para Render
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
-    
-    # Inicia el bot de Telegram
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
