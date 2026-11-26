@@ -1,4 +1,5 @@
 ﻿import os
+import re
 import json
 import base64
 import asyncio
@@ -11,7 +12,6 @@ from openai import OpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
-# Variables de entorno (acepta OPENROUTER_* y mantiene compatibilidad con NARAROUTER_*)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("NARAROUTER_API_KEY")
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or os.environ.get("NARAROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
@@ -45,15 +45,11 @@ def obtener_dolar_clp():
         return 950.0
 
 def identificar_carta(contenido, es_imagen=False):
-    prompt = """
-    Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta de la imagen o texto.
-    Responde ÚNICAMENTE con un objeto JSON válido (sin bloques markdown) con estas claves:
-    {
-      "juego": "mtg" | "pokemon" | "yugioh" | "onepiece" | "lorcana" | "otro",
-      "nombre": "nombre exacto de la carta en inglés",
-      "numero": "código o número de colección si aparece (ej. 199/165 o LOB-001), sino vacío"
-    }
-    """
+    prompt = (
+        "Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta.\n"
+        "Responde SOLO con un JSON válido, sin texto adicional ni markdown, con estas claves exactas:\n"
+        '{"juego": "mtg|pokemon|yugioh|onepiece|lorcana|otro", "nombre": "nombre exacto en inglés", "numero": "código/número de colección o vacío"}'
+    )
     
     if es_imagen:
         buffer = BytesIO()
@@ -76,18 +72,28 @@ def identificar_carta(contenido, es_imagen=False):
     else:
         modelo_activo = OPENROUTER_TEXT_MODEL
         messages = [
-            {"role": "user", "content": f"{prompt}\nConsulta del usuario: {contenido}"}
+            {"role": "user", "content": f"{prompt}\nConsulta: {contenido}"}
         ]
 
-    response = client.chat.completions.create(
-        model=modelo_activo,
-        messages=messages,
-        temperature=0.1
-    )
-    
-    texto = response.choices[0].message.content
-    texto_limpio = texto.replace("`json", "").replace("`", "").strip()
-    return json.loads(texto_limpio)
+    # Hasta 2 intentos por si openrouter/free enruta a un modelo gratuito saturado o con respuesta vacía
+    ultimo_error = None
+    for _ in range(2):
+        response = client.chat.completions.create(
+            model=modelo_activo,
+            messages=messages,
+            temperature=0.1
+        )
+        texto = (response.choices[0].message.content or "").strip()
+        match = re.search(r"\{.*\}", texto, re.DOTALL)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError as e:
+                ultimo_error = e
+        else:
+            ultimo_error = ValueError(f"El modelo ({response.model}) devolvió respuesta vacía o sin JSON: '{texto[:100]}'")
+
+    raise ultimo_error
 
 def consultar_precios(info: dict) -> str:
     juego = info.get("juego", "otro").lower()
