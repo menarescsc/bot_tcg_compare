@@ -12,21 +12,22 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-NROUTER_API_KEY = os.environ.get("NROUTER_API_KEY")
-NROUTER_TEXT_MODEL = os.environ.get("NROUTER_TEXT_MODEL", "nrouter/auto")
-NROUTER_VISION_MODEL = os.environ.get("NROUTER_VISION_MODEL", "gpt-4o-mini")
+NARAROUTER_API_KEY = os.environ.get("NARAROUTER_API_KEY") or os.environ.get("NROUTER_API_KEY")
+NARAROUTER_BASE_URL = os.environ.get("NARAROUTER_BASE_URL", "https://router.bynara.id/v1")
+NARAROUTER_TEXT_MODEL = os.environ.get("NARAROUTER_TEXT_MODEL", "auto/bynara")
+NARAROUTER_VISION_MODEL = os.environ.get("NARAROUTER_VISION_MODEL", "agnes-2.5-flash")
 PORT = int(os.environ.get("PORT", 10000))
 
 client = OpenAI(
-    base_url="https://api.nrouter.ai/v1",
-    api_key=NROUTER_API_KEY
+    base_url=NARAROUTER_BASE_URL,
+    api_key=NARAROUTER_API_KEY
 )
 
 app_web = Flask(__name__)
 
 @app_web.route("/")
 def health_check():
-    return "Bot TCG activo (nRouter)", 200
+    return "Bot TCG activo (NaraRouter)", 200
 
 def iniciar_servidor_web():
     app_web.run(host="0.0.0.0", port=PORT)
@@ -54,7 +55,7 @@ def identificar_carta(contenido, es_imagen=False):
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
         
-        modelo_activo = NROUTER_VISION_MODEL
+        modelo_activo = NARAROUTER_VISION_MODEL
         messages = [
             {
                 "role": "user",
@@ -68,7 +69,7 @@ def identificar_carta(contenido, es_imagen=False):
             }
         ]
     else:
-        modelo_activo = NROUTER_TEXT_MODEL
+        modelo_activo = NARAROUTER_TEXT_MODEL
         messages = [
             {"role": "user", "content": f"{prompt}\nConsulta del usuario: {contenido}"}
         ]
@@ -154,7 +155,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg_espera = await update.message.reply_text("⏳ Analizando carta con nRouter y consultando mercado...")
+    msg_espera = await update.message.reply_text("⏳ Analizando carta con NaraRouter y consultando mercado...")
     try:
         if update.message.photo:
             foto = await update.message.photo[-1].get_file()
@@ -167,7 +168,7 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
     except Exception as e:
-        await msg_espera.edit_text(f"❌ Error procesando la carta ({NROUTER_VISION_MODEL}):\n{str(e)}", parse_mode="Markdown")
+        await msg_espera.edit_text(f"❌ Error con NaraRouter:\n{str(e)}", parse_mode="Markdown")
 
 def main():
     threading.Thread(target=iniciar_servidor_web, daemon=True).start()
@@ -178,7 +179,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
-    print("Agente TCG (nRouter Vision + Text) iniciado...")
+    print("Agente TCG (NaraRouter) iniciado correctamente...")
     app.run_polling()
 
 if __name__ == "__main__":
