@@ -15,8 +15,6 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("NARAROUTER_API_KEY")
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or os.environ.get("NARAROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
-OPENROUTER_VISION_MODEL = os.environ.get("OPENROUTER_VISION_MODEL") or os.environ.get("NARAROUTER_VISION_MODEL") or "google/gemma-4-26b-a4b-it:free"
-OPENROUTER_TEXT_MODEL = os.environ.get("OPENROUTER_TEXT_MODEL") or os.environ.get("NARAROUTER_TEXT_MODEL") or OPENROUTER_VISION_MODEL
 PORT = int(os.environ.get("PORT", 10000))
 
 client = OpenAI(
@@ -32,7 +30,7 @@ app_web = Flask(__name__)
 
 @app_web.route("/")
 def health_check():
-    return "Bot TCG activo (OpenRouter)", 200
+    return "Bot TCG activo (OpenRouter + TCGdex)", 200
 
 def iniciar_servidor_web():
     app_web.run(host="0.0.0.0", port=PORT)
@@ -57,12 +55,12 @@ def identificar_carta(contenido, es_imagen=False):
         buffer = BytesIO()
         contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
         img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        modelos_candidatos = list(dict.fromkeys([
-            OPENROUTER_VISION_MODEL,
-            "qwen/qwen3-vl-32b-instruct:free",
-            "mistralai/mistral-small-3.1-24b-instruct:free",
+        modelos_candidatos = [
+            "google/gemma-4-26b-a4b-it:free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free",
             "openrouter/free"
-        ]))
+        ]
         messages = [
             {
                 "role": "user",
@@ -73,14 +71,14 @@ def identificar_carta(contenido, es_imagen=False):
             }
         ]
     else:
-        modelos_candidatos = list(dict.fromkeys([
-            OPENROUTER_TEXT_MODEL,
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "mistralai/mistral-small-3.1-24b-instruct:free",
+        modelos_candidatos = [
+            "google/gemma-4-26b-a4b-it:free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra:free",
             "openrouter/free"
-        ]))
+        ]
         messages = [
-            {"role": "system", "content": "Devuelve únicamente un objeto JSON válido sin bloques markdown ni explicaciones."},
+            {"role": "system", "content": "Devuelve únicamente un objeto JSON válido sin explicaciones."},
             {"role": "user", "content": f"{prompt}\nCarta consultada: {contenido}"}
         ]
 
@@ -91,7 +89,8 @@ def identificar_carta(contenido, es_imagen=False):
                 model=modelo,
                 messages=messages,
                 temperature=0.1,
-                max_tokens=1500
+                max_tokens=1500,
+                extra_body={"reasoning": {"effort": "none"}}
             )
             msg = response.choices[0].message
             texto = (msg.content or "").strip()
@@ -101,9 +100,8 @@ def identificar_carta(contenido, es_imagen=False):
             match = re.search(r"\{.*\}", texto, re.DOTALL)
             if match:
                 return json.loads(match.group(0))
-            ultimo_error = ValueError(f"Respuesta sin JSON ({modelo}): '{texto[:80]}'")
+            ultimo_error = ValueError(f"Sin JSON en {modelo}: '{texto[:60]}'")
         except Exception as e:
-            # Si da 429 (saturado) o 404 (modelo no disponible), salta al siguiente candidato
             ultimo_error = e
             continue
 
@@ -147,38 +145,50 @@ def consultar_precios(info: dict) -> str:
             )
 
     elif juego == "pokemon":
-        query = f'name:"{nombre}"'
-        if "/" in numero:
-            num_limpio = numero.split("/")[0].lstrip("0")
-            if num_limpio:
-                query += f' number:{num_limpio}'
-        url_pkmn = (
-            f"https://api.pokemontcg.io/v2/cards?q={requests.utils.quote(query)}"
-            f"&pageSize=5&orderBy=-set.releaseDate"
-        )
         try:
-            r = requests.get(url_pkmn, timeout=15)
+            r = requests.get(
+                f"https://api.tcgdex.net/v2/en/cards?name={requests.utils.quote(nombre)}",
+                timeout=10
+            )
             if r.status_code == 200 and r.text.strip():
-                data = r.json().get("data", [])
-                if data:
-                    carta = next((c for c in data if c.get("tcgplayer", {}).get("prices")), data[0])
-                    precios = carta.get("tcgplayer", {}).get("prices", {})
-                    lineas = [f"⚡ *{carta['name']}* ({carta['set']['name']} - {carta.get('number')}/{carta['set']['printedTotal']})"]
-                    for variante, valores in precios.items():
-                        market = float(valores.get("market") or 0)
-                        low = float(valores.get("low") or 0)
-                        if market > 0:
-                            lineas.append(f"• *{variante.capitalize()}:* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}")
-                    if len(lineas) > 1:
-                        lineas.append(f"🔗 [Ver en TCGplayer]({carta.get('tcgplayer', {}).get('url', '')})")
-                        return "\n".join(lineas)
+                lista = r.json()
+                if isinstance(lista, list) and lista:
+                    num_buscado = numero.split("/")[0].lstrip("0") if "/" in numero else numero.lstrip("0")
+                    candidatos = [c for c in lista if num_buscado and str(c.get("localId", "")).lstrip("0") == num_buscado]
+                    seleccion = candidatos[0] if candidatos else lista[-1]
+
+                    det = requests.get(f"https://api.tcgdex.net/v2/en/cards/{seleccion['id']}", timeout=10)
+                    if det.status_code == 200 and det.text.strip():
+                        carta = det.json()
+                        pricing = carta.get("pricing", {})
+                        tcg = pricing.get("tcgplayer", {})
+                        cm = pricing.get("cardmarket", {})
+
+                        lineas = [f"⚡ *{carta.get('name')}* ({carta.get('set', {}).get('name', 'Set')} - {carta.get('localId')})"]
+                        for variante, vals in tcg.items():
+                            if isinstance(vals, dict):
+                                market = float(vals.get("marketPrice") or vals.get("midPrice") or 0)
+                                low = float(vals.get("lowPrice") or 0)
+                                if market > 0:
+                                    lineas.append(
+                                        f"🇺🇸 *TCGplayer ({variante}):* Market ${market:.2f} (~${int(market * dolar):,} CLP) | Low ${low:.2f}"
+                                    )
+                        if isinstance(cm, dict) and cm.get("trend"):
+                            trend_eur = float(cm.get("trend") or 0)
+                            if trend_eur > 0:
+                                lineas.append(f"🇪🇺 *Cardmarket Trend:* €{trend_eur:.2f}")
+
+                        if len(lineas) > 1:
+                            busqueda_url = requests.utils.quote(f"{carta.get('name')} {carta.get('localId')}".strip())
+                            lineas.append(f"🔗 [Ver en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})")
+                            return "\n".join(lineas)
         except Exception:
             pass
 
     busqueda_url = requests.utils.quote(f"{nombre} {numero}".strip())
     return (
         f"🔍 *Carta detectada:* {nombre} ({juego.upper()})\n"
-        f"No tengo integración directa de precios para este juego/edición aún, pero puedes ver el precio exacto aquí:\n"
+        f"No encontré precios listados para esta edición exacta, pero puedes verlos aquí:\n"
         f"👉 [Buscar en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})"
     )
 
@@ -189,7 +199,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg_espera = await update.message.reply_text("⏳ Analizando carta con OpenRouter y consultando mercado...")
+    msg_espera = await update.message.reply_text("⏳ Analizando carta y consultando mercado...")
     try:
         if update.message.photo:
             foto = await update.message.photo[-1].get_file()
@@ -211,7 +221,7 @@ def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
-    print("Agente TCG (OpenRouter con Fallback) iniciado correctamente...")
+    print("Agente TCG (OpenRouter + TCGdex) iniciado correctamente...")
     app.run_polling()
 
 if __name__ == "__main__":
