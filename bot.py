@@ -4,6 +4,7 @@ import json
 import base64
 import asyncio
 import threading
+import time
 import requests
 from io import BytesIO
 from PIL import Image
@@ -39,14 +40,50 @@ def formato_clp(valor_usd: float, dolar: float) -> str:
     pesos = int(round(valor_usd * dolar))
     return f"{pesos:,}".replace(",", ".")
 
-def obtener_dolar_clp() -> float:
-    try:
-        r = requests.get("https://mindicador.cl/api/dolar", timeout=5)
-        if r.status_code == 200 and r.text.strip():
-            return float(r.json()["serie"][0]["valor"])
-    except Exception:
-        pass
-    return 950.0
+_DOLAR_CACHE = {"valor": None, "fecha": "", "ts": 0.0}
+_DOLAR_TTL = 3600
+
+def _dolar_mindicador() -> tuple:
+    r = requests.get("https://mindicador.cl/api/dolar", timeout=5)
+    j = r.json()["serie"][0]
+    return float(j["valor"]), j.get("fecha", "")[:10]
+
+def _dolar_indicadores_cl() -> tuple:
+    r = requests.get("https://indicadores.cl/api/v1/dolar.json", timeout=5)
+    j = r.json()
+    return float(j["valor"]), j.get("fecha", "")[:10]
+
+def _dolar_preciodolarhoy() -> tuple:
+    r = requests.get("https://preciodolarhoy.cl/api/hoy.json", timeout=5)
+    j = r.json()["dolar"]
+    return float(j["valor"]), (j.get("vigente_para") or "")[:10]
+
+def _dolar_boostr() -> tuple:
+    r = requests.get("https://api.boostr.cl/economy/indicator/dolar.json", timeout=5)
+    j = r.json()["data"]
+    return float(j["value"]), j.get("date", "")
+
+_FUENTES_DOLAR = (_dolar_mindicador, _dolar_indicadores_cl, _dolar_preciodolarhoy, _dolar_boostr)
+
+def obtener_dolar_info() -> tuple:
+    """Dólar observado (Banco Central de Chile) del día, con caché de 1 hora.
+
+    Cadena de respaldo: si una fuente falla o entrega basura, se prueba la siguiente.
+    """
+    ahora = time.time()
+    if _DOLAR_CACHE["valor"] and ahora - _DOLAR_CACHE["ts"] < _DOLAR_TTL:
+        return _DOLAR_CACHE["valor"], _DOLAR_CACHE["fecha"]
+    for fuente in _FUENTES_DOLAR:
+        try:
+            valor, fecha = fuente()
+            if 400 <= valor <= 3000:
+                _DOLAR_CACHE.update(valor=valor, fecha=fecha, ts=ahora)
+                return valor, fecha
+        except Exception:
+            continue
+    if _DOLAR_CACHE["valor"]:
+        return _DOLAR_CACHE["valor"], _DOLAR_CACHE["fecha"]
+    return 950.0, ""
 
 def identificar_carta(contenido, es_imagen=False):
     prompt = (
@@ -119,8 +156,10 @@ def consultar_precios(info: dict) -> str:
     juego = info.get("juego", "otro").lower()
     nombre = info.get("nombre", "").strip()
     numero = info.get("numero", "").strip()
-    dolar = obtener_dolar_clp()
+    dolar, fecha_dolar = obtener_dolar_info()
     dolar_str = f"{int(round(dolar)):,}".replace(",", ".")
+    fecha_str = f" · {fecha_dolar[8:10]}-{fecha_dolar[5:7]}-{fecha_dolar[0:4]}" if len(fecha_dolar) == 10 else ""
+    linea_dolar = f"💵 _Dólar ref.: {dolar_str} CLP{fecha_str}_"
 
     if juego == "mtg":
         r = requests.get(
@@ -149,7 +188,7 @@ def consultar_precios(info: dict) -> str:
             if usd == 0 and usd_foil == 0:
                 lineas.append("• Sin precio USD listado para esta edición.")
             lineas.extend([
-                f"💵 _Dólar ref.: {dolar_str} CLP_",
+                linea_dolar,
                 f"🔗 [Ver carta en Scryfall]({data.get('scryfall_uri')})"
             ])
             return "\n".join(lineas)
@@ -169,7 +208,7 @@ def consultar_precios(info: dict) -> str:
                 f"• ${tcg:.2f} USD → *{formato_clp(tcg, dolar)} CLP*",
                 f"  ↳ _Trade 80%:_ {formato_clp(tcg * 0.8, dolar)} CLP",
                 "",
-                f"💵 _Dólar ref.: {dolar_str} CLP_",
+                linea_dolar,
                 f"🔗 [Comparar precios en TCGplayer](https://www.tcgplayer.com/search/all/product?q={requests.utils.quote(carta['name'])})"
             ]
             return "\n".join(lineas)
@@ -235,7 +274,7 @@ def consultar_precios(info: dict) -> str:
                             busqueda_url = requests.utils.quote(f"{carta.get('name')} {carta.get('localId')}".strip())
                             lineas.extend([
                                 "",
-                                f"💵 _Dólar ref.: {dolar_str} CLP_",
+                                linea_dolar,
                                 f"🔗 [Comparar publicaciones en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})"
                             ])
                             return "\n".join(lineas)
