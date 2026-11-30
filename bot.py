@@ -37,7 +37,7 @@ def iniciar_servidor_web():
 
 def formato_clp(valor_usd: float, dolar: float) -> str:
     pesos = int(round(valor_usd * dolar))
-    return f"".replace(",", ".")
+    return f"{pesos:,}".replace(",", ".")
 
 def obtener_dolar_clp() -> float:
     try:
@@ -120,35 +120,37 @@ def consultar_precios(info: dict) -> str:
     nombre = info.get("nombre", "").strip()
     numero = info.get("numero", "").strip()
     dolar = obtener_dolar_clp()
-    dolar_str = f"".replace(",", ".")
+    dolar_str = f"{int(round(dolar)):,}".replace(",", ".")
 
     if juego == "mtg":
-        r = requests.get(f"https://api.scryfall.com/cards/named?fuzzy={requests.utils.quote(nombre)}", timeout=10)
+        r = requests.get(
+            f"https://api.scryfall.com/cards/named?fuzzy={requests.utils.quote(nombre)}",
+            headers={"User-Agent": "BotTCGCompare/1.0 (+https://bot-tcg-compare.onrender.com)"},
+            timeout=10
+        )
         if r.status_code == 200 and r.text.strip():
             data = r.json()
             p = data.get("prices", {})
             usd = float(p.get("usd") or 0)
             usd_foil = float(p.get("usd_foil") or 0)
-            eur = p.get("eur") or "N/A"
             
             lineas = [
                 f"🃏 *{data.get('name')}*",
                 f"📦 _Edición:_ {data.get('set_name')} ({data.get('set', '').upper()})",
                 "",
-                "💰 *Valores de Mercado (TCGplayer):*"
+                "💰 *Precio de mercado (TCGplayer):*"
             ]
             if usd > 0:
-                lineas.append(f"• *Normal:* *{formato_clp(usd, dolar)} CLP* (${usd:.2f} USD)")
-                lineas.append(f"  ↳ _Ref. Trade 80%:_ {formato_clp(usd * 0.8, dolar)} CLP")
+                lineas.append(f"• *Normal:* ${usd:.2f} USD → *{formato_clp(usd, dolar)} CLP*")
+                lineas.append(f"  ↳ _Trade 80%:_ {formato_clp(usd * 0.8, dolar)} CLP")
             if usd_foil > 0:
-                lineas.append(f"• *Foil:* *{formato_clp(usd_foil, dolar)} CLP* (${usd_foil:.2f} USD)")
+                lineas.append(f"• *Foil:* ${usd_foil:.2f} USD → *{formato_clp(usd_foil, dolar)} CLP*")
+                lineas.append(f"  ↳ _Trade 80%:_ {formato_clp(usd_foil * 0.8, dolar)} CLP")
             if usd == 0 and usd_foil == 0:
                 lineas.append("• Sin precio USD listado para esta edición.")
             lineas.extend([
-                f"🇪🇺 *Cardmarket:* €{eur}",
-                "",
                 f"💵 _Dólar ref.: {dolar_str} CLP_",
-                f"🔗 [Ver ficha completa en Scryfall]({data.get('scryfall_uri')})"
+                f"🔗 [Ver carta en Scryfall]({data.get('scryfall_uri')})"
             ])
             return "\n".join(lineas)
 
@@ -158,19 +160,17 @@ def consultar_precios(info: dict) -> str:
             carta = r.json()["data"][0]
             p = carta["card_prices"][0]
             tcg = float(p.get("tcgplayer_price") or 0)
-            ebay = float(p.get("ebay_price") or 0)
             
             lineas = [
                 f"🐉 *{carta['name']}*",
                 f"🏷️ _Tipo:_ {carta.get('type', 'Carta Yu-Gi-Oh!')}",
                 "",
-                "💰 *Valores de Mercado:*",
-                f"• *TCGplayer:* *{formato_clp(tcg, dolar)} CLP* (${tcg:.2f} USD)",
-                f"  ↳ _Ref. Trade 80%:_ {formato_clp(tcg * 0.8, dolar)} CLP",
-                f"• *eBay:* *{formato_clp(ebay, dolar)} CLP* (${ebay:.2f} USD)",
-                f"🇪🇺 *Cardmarket:* €{p.get('cardmarket_price', 'N/A')}",
+                "💰 *Precio de mercado (TCGplayer):*",
+                f"• ${tcg:.2f} USD → *{formato_clp(tcg, dolar)} CLP*",
+                f"  ↳ _Trade 80%:_ {formato_clp(tcg * 0.8, dolar)} CLP",
                 "",
-                f"💵 _Dólar ref.: {dolar_str} CLP_"
+                f"💵 _Dólar ref.: {dolar_str} CLP_",
+                f"🔗 [Comparar precios en TCGplayer](https://www.tcgplayer.com/search/all/product?q={requests.utils.quote(carta['name'])})"
             ]
             return "\n".join(lineas)
 
@@ -184,15 +184,28 @@ def consultar_precios(info: dict) -> str:
                 lista = r.json()
                 if isinstance(lista, list) and lista:
                     num_buscado = numero.split("/")[0].lstrip("0") if "/" in numero else numero.lstrip("0")
+                    denominador = int(numero.split("/")[1]) if "/" in numero else 0
+                    exactos = [c for c in lista if c.get("name", "").strip().lower() == nombre.lower()]
                     candidatos = [c for c in lista if num_buscado and str(c.get("localId", "")).lstrip("0") == num_buscado]
-                    seleccion = candidatos[0] if candidatos else lista[-1]
+                    if candidatos:
+                        prioridad = [c for c in candidatos if c in exactos] or candidatos
+                        seleccion = prioridad[0]
+                        if denominador:
+                            for c in prioridad[:5]:
+                                det_c = requests.get(f"https://api.tcgdex.net/v2/en/cards/{c['id']}", timeout=10)
+                                if det_c.status_code == 200 and det_c.text.strip():
+                                    total = det_c.json().get("set", {}).get("cardCount", {}).get("total")
+                                    if total == denominador:
+                                        seleccion = c
+                                        break
+                    else:
+                        seleccion = exactos[0] if exactos else lista[-1]
 
                     det = requests.get(f"https://api.tcgdex.net/v2/en/cards/{seleccion['id']}", timeout=10)
                     if det.status_code == 200 and det.text.strip():
                         carta = det.json()
                         pricing = carta.get("pricing", {})
                         tcg = pricing.get("tcgplayer", {})
-                        cm = pricing.get("cardmarket", {})
                         
                         nombres_variantes = {
                             "normal": "Normal",
@@ -206,24 +219,17 @@ def consultar_precios(info: dict) -> str:
                             f"⚡ *{carta.get('name')}*",
                             f"📦 _Set:_ {carta.get('set', {}).get('name', 'Desconocido')} (#{carta.get('localId')})",
                             "",
-                            "💰 *Valores de Mercado (TCGplayer):*"
+                            "💰 *Precio de mercado (TCGplayer):*"
                         ]
                         tiene_precios = False
                         for variante, vals in tcg.items():
                             if isinstance(vals, dict):
                                 market = float(vals.get("marketPrice") or vals.get("midPrice") or 0)
-                                low = float(vals.get("lowPrice") or 0)
                                 if market > 0:
                                     tiene_precios = True
                                     etiqueta = nombres_variantes.get(variante, variante.replace("-", " ").title())
-                                    lineas.append(f"• *{etiqueta}:* *{formato_clp(market, dolar)} CLP* (${market:.2f} USD)")
-                                    lineas.append(f"  ↳ _Mínimo (Low):_ ${low:.2f} | _Trade 80%:_ {formato_clp(market * 0.8, dolar)} CLP")
-                        
-                        if isinstance(cm, dict) and cm.get("trend"):
-                            trend_eur = float(cm.get("trend") or 0)
-                            if trend_eur > 0:
-                                tiene_precios = True
-                                lineas.append(f"🇪🇺 *Cardmarket (Trend):* €{trend_eur:.2f}")
+                                    lineas.append(f"• *{etiqueta}:* ${market:.2f} USD → *{formato_clp(market, dolar)} CLP*")
+                                    lineas.append(f"  ↳ _Trade 80%:_ {formato_clp(market * 0.8, dolar)} CLP")
 
                         if tiene_precios:
                             busqueda_url = requests.utils.quote(f"{carta.get('name')} {carta.get('localId')}".strip())
