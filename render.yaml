@@ -6,7 +6,17 @@
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
     envVars:
-      - key: "9188212153:AAH7JgPNy6gZSsyhwM_58XLCvhLjt7p0FXU"
+      # Secrets are declared as placeholders only. Render prompts for their
+      # values on the FIRST Blueprint creation and IGNORES them on updates, so
+      # every value below must live in the Render Dashboard (Environment tab).
+      # Never write a secret in this file: it travels with the repository.
+      # https://render.com/docs/blueprint-spec#prompting-for-secret-values
+      - key: TELEGRAM_TOKEN
         sync: false
-      - key: "sk-nry-PZahz14Jj9ELWLJPzlD2m5aZoGnVKoEN0Jok2VrXr20"
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: TCGMATCH_API_KEY
+        sync: false
+      # Optional: Telegram user ids allowed to run /tcg_usage (comma separated).
+      - key: TCGMATCH_ADMIN_USER_IDS
         sync: false
