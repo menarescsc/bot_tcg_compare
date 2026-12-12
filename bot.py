@@ -18,6 +18,11 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 from dotenv import load_dotenv
 
 from tcgmatch import CardPrice, CardSummary, TCGMatchClient, TCGMatchError
+from reconocimiento import (
+    PROMPT_RECONOCIMIENTO,
+    Reconocimiento,
+    ReconocimientoInvalido,
+)
 
 # Local development only: reads .env if present. It never overrides variables
 # that the platform (Render) already injected, so production is unaffected.
@@ -176,6 +181,44 @@ def _numero_coincide(carta: CardSummary, numero_buscado: Optional[str]) -> bool:
     return False
 
 
+def _partes_codigo(codigo: str) -> tuple:
+    """('SSP', '57') for 'SSP 057', (None, '4') for '4/102', ('BT3-092', None)."""
+    texto = (codigo or "").strip().upper()
+    if not texto:
+        return (None, None)
+    particula = texto.split()[0]
+    if particula.replace("/", "").isdigit():
+        digitos = re.findall(r"\d+", texto)
+        return (None, digitos[0].lstrip("0") or "0" if digitos else None)
+    resto = " ".join(texto.split()[1:])
+    digitos = re.findall(r"\d+", resto)
+    return (particula, digitos[0].lstrip("0") or "0" if digitos else None)
+
+
+def _codigos_coinciden(codigo_api: Optional[str], codigo_detectado: str) -> bool:
+    """True when a TCGmatch ``code`` is the card the vision model reported.
+
+    Set codes are compared case-insensitively and collector numbers ignoring
+    leading zeros ('SSP 057' == 'SSP 057/191'). Two different set codes never
+    match, even when the collector number happens to be the same.
+    """
+    if not codigo_api or not codigo_detectado:
+        return False
+    izq, der = codigo_api.strip().upper(), codigo_detectado.strip().upper()
+    if izq == der:
+        return True
+    sigla_izq, num_izq = _partes_codigo(izq)
+    sigla_der, num_der = _partes_codigo(der)
+    if sigla_izq and sigla_der:
+        if sigla_izq != sigla_der:
+            return False
+        return num_izq is None or num_der is None or num_izq == num_der
+    # One side carries no set code ('4/102'): only the collector number is left.
+    if num_izq is None or num_der is None:
+        return False
+    return num_izq == num_der
+
+
 def _tcgmatch_mejor_carta(carts, nombre: str, numero: str) -> Optional[CardSummary]:
     """Elige la carta más probable de un resultado de búsqueda. Vacío si no hay candidato."""
     lista = list(carts)
@@ -200,6 +243,37 @@ def _tcgmatch_mejor_carta(carts, nombre: str, numero: str) -> Optional[CardSumma
     return (solo_cartas or pool)[0]
 
 
+def _tcgmatch_buscar(nombre: str, codigo_set: str, game_id: str) -> list:
+    """Two-step search per the TCGmatch recipe.
+
+    1. ``q='{nombre} {codigo_set}'`` (limit 10) — the exact hit.
+    2. If that yields no card whose ``code`` matches the detected set code,
+       retry with ``q='{nombre}'`` and filter locally by ``code``.
+
+    Returns [] when a set code was detected but nothing matches it: quoting a
+    different printing under the user's code would be a lie, and the other price
+    sources (TCGdex / Scryfall / YGOPRODeck) pick the query up from there.
+    """
+    consulta = f"{nombre} {codigo_set}".strip() if codigo_set else nombre
+    candidatos = list(TCGMATCH_CLIENT.search_cards(consulta, game=game_id, limit=10).cards)
+    if not codigo_set:
+        return candidatos
+    if candidatos and not any(c.code for c in candidatos):
+        return candidatos  # the API exposed no ``code``: there is nothing to filter on
+
+    exactos = [c for c in candidatos if _codigos_coinciden(c.code, codigo_set)]
+    if exactos:
+        return exactos
+
+    candidatos = list(TCGMATCH_CLIENT.search_cards(nombre, game=game_id, limit=10).cards)
+    exactos = [c for c in candidatos if _codigos_coinciden(c.code, codigo_set)]
+    if exactos:
+        return exactos
+    if candidatos and not any(c.code for c in candidatos):
+        return candidatos
+    return []
+
+
 def _clp(valor) -> str:
     return f"${int(round(valor)):,}".replace(",", ".")
 
@@ -211,13 +285,49 @@ def _md(texto) -> str:
     return re.sub(r"([_*`\[\]\\])", r"\\\1", str(texto))
 
 
-def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice) -> str:
-    lineas = [f"🇨🇱 *{_md(carta.name)}*"]
+def _normalizar_dato(texto: str) -> str:
+    texto = unicodedata.normalize("NFKD", texto or "").encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]+", " ", texto.lower()).strip()
+
+
+def _mismo_dato(izquierdo: str, derecho: str) -> bool:
+    """True when two labels say the same thing in different vocabularies."""
+    a, b = _normalizar_dato(izquierdo), _normalizar_dato(derecho)
+    if not a or not b:
+        return False
+    return a == b or a in b or b in a
+
+
+def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reconocimiento] = None, alternativas: Optional[list] = None) -> str:
+    """Structured card sheet: what was detected, then the CLP price of today."""
+    recon = recon or Reconocimiento(juego=carta.game.id, nombre=carta.name, codigo_set=carta.code or "")
+    nombre = recon.nombre or carta.name
+    codigo = recon.codigo_set or carta.code or ""
+
+    lineas = [f"🃏 *Carta detectada:* {_md(nombre)}" + (f" ({_md(codigo)})" if codigo else "")]
     if carta.set:
-        codigo = f" {_md(carta.code)}" if carta.code else ""
-        lineas.append(f"📦 _Set:_ {_md(carta.set.name)}{codigo}")
-    if carta.rarity:
-        lineas.append(f"🏷️ _Rareza:_ {_md(carta.rarity)}")
+        lineas.append(f"🗂️ _Set:_ {_md(carta.set.name)}")
+    # TCGmatch publishes no language field: say so instead of implying it knows.
+    lineas.append(f"🗣 *Idioma detectado:* {recon.idioma_etiqueta}")
+    lineas.append("_TCGmatch no separa por idioma en su catálogo: el precio de abajo agrupa todas las publicaciones de esta ficha._")
+    lineas.append(f"🏷️ *Edición / Origen:* {_md(recon.tipo_edicion or 'No detectado')}")
+    lineas.append(f"✨ *Acabado / Rareza:* {_md(recon.acabado_rareza or 'No detectado')}")
+
+    detalles = [item for item in recon.diferencias_visuales if item]
+    # The catalog rarity is only worth a line when it says something the vision
+    # model did not already ("Reverse Holo" vs "Reverse Holo" adds nothing).
+    if carta.rarity and not _mismo_dato(recon.acabado_rareza, carta.rarity):
+        detalles.append(f"Rareza en catálogo: {carta.rarity}")
+    if detalles:
+        lineas.append(f"🔍 *Detalles notables:* {_md(' · '.join(detalles))}")
+
+    if alternativas and len(alternativas) > 1:
+        lineas.append("")
+        lineas.append(f"⚠️ *TCGmatch tiene {len(alternativas)} fichas para este código:*")
+        for alt in alternativas:
+            etiqueta = f"*{_md(alt.name)}*" + (f" · {_md(alt.code)}" if alt.code else "")
+            lineas.append(f"• {etiqueta} — [ver ficha]({alt.url})" if alt.url else f"• {etiqueta}")
+
     lineas.append("")
     lineas.append("💰 *Precio de hoy en TCGmatch (CLP):*")
     if precio.market is not None:
@@ -231,38 +341,48 @@ def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice) -> str:
     if precio.market is None and precio.low is None and precio.high is None:
         lineas.append("_Sin publicaciones activas en TCGmatch hoy._")
     if carta.url:
-        lineas.extend(["", f"🔗 [Ver carta en TCGmatch]({carta.url})"])
+        lineas.extend(["", f"🔗 [Ver publicaciones en TCGmatch]({carta.url})"])
     return "\n".join(lineas)
 
 
-def _tcgmatch_precio(juego: str, nombre: str, numero: str) -> Optional[str]:
+def _tcgmatch_precio(juego: str, nombre: str, numero: str, *, codigo_set: str = "", recon: Optional[Reconocimiento] = None) -> Optional[str]:
     """Precio TCGmatch en CLP. Devuelve None cuando hay que usar las otras fuentes."""
     if not TCGMATCH_CLIENT.is_configured or not nombre:
         return None
+    if recon is None:
+        recon = Reconocimiento(juego=juego, nombre=nombre, numero=numero, codigo_set=codigo_set)
+    codigo_set = codigo_set or recon.codigo_set
     try:
-        game_id = _tcgmatch_juego_id(juego)
+        game_id = _tcgmatch_juego_id(recon.juego or juego)
         if not game_id:
             return None
-        resultado = TCGMATCH_CLIENT.search_cards(nombre, game=game_id, limit=20)
-        carta = _tcgmatch_mejor_carta(resultado.cards, nombre, numero)
+        candidatos = _tcgmatch_buscar(nombre, codigo_set, game_id)
+        if not candidatos:
+            return None  # 1-2 créditos gastados en buscar; sin candidato no se paga el precio
+        carta = _tcgmatch_mejor_carta(candidatos, nombre, numero)
         if carta is None:
-            return None  # 1 crédito gastado en buscar; sin candidato no se paga el precio
+            return None
         precio = TCGMATCH_CLIENT.get_card_price(carta.id)
         if precio.market is None and precio.low is None and precio.high is None:
             return None  # nadie publica en TCGmatch: siguen las otras fuentes
-        return _tcgmatch_bloque(carta, precio)
+        # Every candidate already matched the detected code (tolerantly, see
+        # _codigos_coinciden): show them all instead of picking a printing in
+        # silence. Without a detected code there is no "same code" claim to make.
+        alternativas = candidatos if (codigo_set and carta.code and len(candidatos) > 1) else None
+        return _tcgmatch_bloque(carta, precio, recon, alternativas)
     except (TCGMatchError, ValueError) as exc:
         # Nunca corta la consulta: fallback a Scryfall / TCGdex / YGOPRODeck.
         print(f"[tcgmatch] fallback a otras fuentes: {exc}")
         return None
 
 
-def identificar_carta(contenido, es_imagen=False):
-    prompt = (
-        "Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta.\n"
-        "Responde SOLO con un JSON válido, sin texto adicional ni markdown, con estas claves exactas:\n"
-        '{"juego": "mtg|pokemon|yugioh|onepiece|lorcana|otro", "nombre": "nombre exacto en inglés", "numero": "código/número de colección o vacío"}'
-    )
+def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
+    """Ask the model for a structured sighting and validate it before pricing.
+
+    Returns a :class:`Reconocimiento`; raises when the model refuses to name the
+    card, because there is nothing to search for without a name.
+    """
+    prompt = PROMPT_RECONOCIMIENTO
     
     if es_imagen:
         buffer = BytesIO()
@@ -316,7 +436,10 @@ def identificar_carta(contenido, es_imagen=False):
 
             match = re.search(r"\{.*\}", texto, re.DOTALL)
             if match:
-                return json.loads(match.group(0))
+                recon = Reconocimiento.desde_payload(json.loads(match.group(0)))
+                if not recon.nombre:
+                    raise ReconocimientoInvalido("el modelo no devolvio un nombre de carta")
+                return recon
             ultimo_error = ValueError("No se pudo interpretar el formato de la carta.")
         except Exception as e:
             ultimo_error = e
@@ -324,12 +447,13 @@ def identificar_carta(contenido, es_imagen=False):
 
     raise ultimo_error
 
-def consultar_precios(info: dict) -> str:
-    juego = info.get("juego", "otro").lower()
-    nombre = info.get("nombre", "").strip()
-    numero = info.get("numero", "").strip()
+def consultar_precios(info) -> str:
+    recon = info if isinstance(info, Reconocimiento) else Reconocimiento.desde_payload(info)
+    juego = (recon.juego or "otro").lower()
+    nombre = recon.nombre.strip()
+    numero = recon.numero.strip()
 
-    bloque_tcgmatch = _tcgmatch_precio(juego, nombre, numero)
+    bloque_tcgmatch = _tcgmatch_precio(juego, nombre, numero, codigo_set=recon.codigo_set, recon=recon)
     if bloque_tcgmatch:
         return bloque_tcgmatch
 

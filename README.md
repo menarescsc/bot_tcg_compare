@@ -5,8 +5,9 @@ Bot de Telegram escrito en Python que identifica cartas coleccionables (TCG) med
 ## ✨ Características
 
 - **Identificación Multimodal (Texto y Foto):** Reconoce el juego, nombre exacto y número de colección de la carta mediante **OpenRouter** con rotación automática (*fallback*) entre modelos gratuitos multimodales (`Gemma 4`, `Qwen3-VL`, `Llama 3.3`).
+- **Reconocimiento de Variantes (DTO estructurado):** Antes de cotizar, el modelo devuelve un JSON validado (`reconocimiento.py`) con **idioma** (ES/EN/JP/Otro, leído del texto de la carta), **código de set** (`SSP 057`, `SVP 085`, `MEW 151/165`), **edición/origen** (Estándar, Promo, Build & Battle con sello, League/Tin/Colección, Play! Pokémon Prize Pack), **acabado/rareza** (Non-Holo, Reverse, Holo, ex/V, Full Art, IR, SIR, Hyper Rare, Master Ball/Poké Ball) y **detalles notables** (sellos, bordes, números de copyright).
 - **Precios en Tiempo Real:**
-  - **TCGmatch (fuente primaria):** Integración con la **API de TCGmatch** (`api.tcgmatch.cl`) para el *precio de hoy* en **CLP** directamente del mercado chileno (precio mercado, mínimo, máximo y publicaciones activas). Si TCGmatch no tiene publicaciones, falla o se quedó sin créditos, el bot **cae automáticamente** a las fuentes siguientes.
+  - **TCGmatch (fuente primaria):** Integración con la **API de TCGmatch** (`api.tcgmatch.cl`) para el *precio de hoy* en **CLP** directamente del mercado chileno (precio mercado, mínimo, máximo y publicaciones activas). La búsqueda corre en **dos pasos**: primero `q={nombre} {codigo_set}` y, si no hay resultado exacto, `q={nombre}` filtrando localmente por el campo `code`. Si TCGmatch devuelve **varias fichas para el mismo código**, el bot las muestra todas (name, code y enlace) en vez de elegir en silencio. Si TCGmatch no tiene publicaciones, falla o se quedó sin créditos, el bot **cae automáticamente** a las fuentes siguientes.
   - **Pokémon TCG:** Integración con **TCGdex API** (precios *Market/Low* en TCGplayer USD y *Trend* en Cardmarket EUR).
   - **Magic: The Gathering (MTG):** Integración con **Scryfall API** (precios Normal, Foil y Cardmarket).
   - **Yu-Gi-Oh!:** Integración con **YGOPRODeck API** (precios TCGplayer, eBay y Cardmarket).
@@ -21,7 +22,7 @@ Bot de Telegram escrito en Python que identifica cartas coleccionables (TCG) med
 | `/start` | Mensaje de bienvenida y modo de uso. |
 | `/tcg_usage` | Consumo del mes en TCGmatch (plan, créditos usados/disponibles, período). **0 créditos.** Requiere tu id en `TCGMATCH_ADMIN_USER_IDS`. |
 
-> **Créditos TCGmatch:** el plan *Gratis* incluye 1.000 créditos/mes. Una consulta completa cuesta ~4 (1 búsqueda + 1 catálogo cacheado 6h + 3 de precio), y `/tcg_usage` cuesta 0. Al agotarse, la API responde `429 quota_exceeded` y el bot sigue funcionando con las demás fuentes.
+> **Créditos TCGmatch:** el plan *Gratis* incluye 1.000 créditos/mes. Una consulta completa cuesta ~4-5 (1-2 búsquedas — la segunda solo si la primera no encuentra el código detectado — + 1 catálogo cacheado 6h + 3 de precio), y `/tcg_usage` cuesta 0. Al agotarse, la API responde `429 quota_exceeded` y el bot sigue funcionando con las demás fuentes.
 
 ## 🛠️ Stack Tecnológico
 
@@ -72,4 +73,5 @@ Las pruebas son herméticas: mockean todas las respuestas de TCGmatch y **nunca*
 | :--- | :--- |
 | `bot.py` | Flujo del bot: identificación, fuentes de precios y comandos. |
 | `tcgmatch.py` | Cliente TCGmatch tipado: autenticación por header, reintentos, timeouts y errores tipados. |
-| `tests/` | Pruebas unitarias del cliente y de la integración con el bot. |
+| `reconocimiento.py` | DTO de la carta detectada: prompt, normalización de idioma, edición y acabado/rareza. |
+| `tests/` | Pruebas unitarias del cliente, del DTO y de la integración con el bot. |

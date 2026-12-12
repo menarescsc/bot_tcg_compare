@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import bot
+from reconocimiento import Reconocimiento, ReconocimientoInvalido
 from tcgmatch import (
     CardPrice,
     CardSummary,
@@ -40,9 +41,11 @@ def make_price(**overrides):
 
 
 class FakeTCGMatchClient:
-    def __init__(self, *, configured=True, cards=None, price=None, error=None, games=None):
+    def __init__(self, *, configured=True, cards=None, price=None, error=None, games=None, card_batches=None):
         self.is_configured = configured
         self._cards = cards or []
+        # One list per search call: drives the two-step "q=nombre codigo" recipe.
+        self._batches = list(card_batches) if card_batches is not None else None
         self._price = price
         self._error = error
         self._games = games or [Game(id="pokemon", name="Pokémon"), Game(id="magic", name="Magic the gathering")]
@@ -58,7 +61,11 @@ class FakeTCGMatchClient:
         self.search_calls.append((q, kwargs))
         if self._error:
             raise self._error
-        return SimpleNamespace(cards=list(self._cards), pagination=SimpleNamespace(total=len(self._cards)))
+        if self._batches is not None:
+            cards = self._batches.pop(0) if self._batches else []
+        else:
+            cards = self._cards
+        return SimpleNamespace(cards=list(cards), pagination=SimpleNamespace(total=len(cards)))
 
     def get_card_price(self, card_id):
         self.price_calls.append(card_id)
@@ -169,17 +176,23 @@ def test_bloque_incluye_precio_clp_y_enlace():
     carta = make_card(123456, "Pikachu ex", code="SSP 057", set_name="Surging Sparks", rarity="Double Rare", url="https://tcgmatch.cl/producto/catalogo/123456")
     bloque = bot._tcgmatch_bloque(carta, make_price())
 
-    assert "*Pikachu ex*" in bloque
+    # Structured sheet: what was detected first, the price below it.
+    assert "*Carta detectada:* Pikachu ex (SSP 057)" in bloque
+    assert "_Set:_ Surging Sparks" in bloque
+    assert "*Idioma detectado:*" in bloque
+    assert "*Edición / Origen:*" in bloque
+    assert "*Acabado / Rareza:*" in bloque
     assert "*Mercado:* $1.800 CLP" in bloque
     assert "_Trade 80%:_ $1.440 CLP" in bloque
     assert "*Mínimo:* $1.000 CLP" in bloque
     assert "*Máximo:* $3.000 CLP" in bloque
     assert "_Publicaciones:_ 4" in bloque
-    assert "Surging Sparks SSP 057" in bloque
     assert "https://tcgmatch.cl/producto/catalogo/123456" in bloque
     # Prices arrive in CLP: no USD conversion, no dollar reference line.
     assert "Dólar" not in bloque
     assert "USD" not in bloque
+    # TCGmatch publishes no language field: the sheet must say so, not guess.
+    assert "no separa por idioma" in bloque
 
 
 def test_bloque_sin_publicaciones_lo_dice():
@@ -216,7 +229,7 @@ def test_precio_devuelve_bloque_cuando_hay_datos(monkeypatch, juegos_catalogo):
 
     assert salida is not None
     assert "Mercado" in salida
-    assert fake.search_calls == [("Pikachu ex", {"game": "pokemon", "limit": 20})]
+    assert fake.search_calls == [("Pikachu ex", {"game": "pokemon", "limit": 10})]
     assert fake.price_calls == ["123456"]
 
 
@@ -394,3 +407,286 @@ def test_tcgmatch_client_arranca_sin_llave_en_los_tests():
     # conftest.py removes TCGMATCH_API_KEY: the suite must never hit the real API.
     assert bot.TCGMATCH_CLIENT.is_configured is False
     assert isinstance(bot.TCGMATCH_CLIENT, TCGMatchClient)
+
+
+# --------------------------------------------------------------------------- #
+# Two-step search: q='{nombre} {codigo_set}' then q='{nombre}' filtered by code
+# --------------------------------------------------------------------------- #
+def test_busca_primero_con_nombre_y_codigo(monkeypatch, juegos_catalogo):
+    carta = make_card(5, "Pikachu ex", code="SSP 057", url="https://tcgmatch.cl/x")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    recon = Reconocimiento.desde_payload({"juego": "pokemon", "nombre": "Pikachu ex", "codigo_set": "SSP 057"})
+    salida = bot.consultar_precios(recon)
+
+    assert salida is not None
+    assert fake.search_calls == [("Pikachu ex SSP 057", {"game": "pokemon", "limit": 10})]
+
+
+def test_sin_resultados_exactos_reintenta_solo_por_nombre(monkeypatch, juegos_catalogo):
+    carta = make_card(9, "Pikachu", code="SSP 057", url="https://tcgmatch.cl/x")
+    fake = FakeTCGMatchClient(card_batches=[[], [carta]], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Pikachu", "057/191", codigo_set="SSP 057")
+
+    assert salida is not None
+    assert fake.search_calls == [
+        ("Pikachu SSP 057", {"game": "pokemon", "limit": 10}),
+        ("Pikachu", {"game": "pokemon", "limit": 10}),
+    ]
+    assert fake.price_calls == ["9"]
+
+
+def test_filtra_localmente_por_el_codigo_desta_detectado(monkeypatch, juegos_catalogo):
+    correcta = make_card(1, "Pikachu ex", code="SSP 057", url="https://tcgmatch.cl/1")
+    otra = make_card(2, "Pikachu ex", code="MEW 151/165", url="https://tcgmatch.cl/2")
+    fake = FakeTCGMatchClient(cards=[otra, correcta], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    bot._tcgmatch_precio("pokemon", "Pikachu ex", "", codigo_set="SSP 057")
+
+    # Both rows came back from the combined query; only the matching code is quoted.
+    assert len(fake.search_calls) == 1
+    assert fake.price_calls == ["1"]
+
+
+def test_ningun_codigo_coincide_no_cotiza_una_ficha_equivocada(monkeypatch, juegos_catalogo):
+    equivocada = make_card(2, "Pikachu ex", code="MEW 151/165", url="https://tcgmatch.cl/2")
+    fake = FakeTCGMatchClient(card_batches=[[equivocada], [equivocada]], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    # Quoting a different printing under the user's set code would be a lie:
+    # hand the query back to TCGdex / Scryfall / YGOPRODeck instead.
+    assert bot._tcgmatch_precio("pokemon", "Pikachu ex", "", codigo_set="SSP 057") is None
+    assert fake.price_calls == []
+
+
+def test_sin_codigo_detectado_se_busca_solo_por_nombre(monkeypatch, juegos_catalogo):
+    carta = make_card(3, "Lightning Bolt", code="LEA 141", url="https://tcgmatch.cl/x")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    bot._tcgmatch_precio("mtg", "Lightning Bolt", "")
+
+    assert fake.search_calls == [("Lightning Bolt", {"game": "magic", "limit": 10})]
+
+
+# --------------------------------------------------------------------------- #
+# Disambiguation: same code, several printings
+# --------------------------------------------------------------------------- #
+def test_varias_fichas_del_mismo_codigo_se_muestran_todas(monkeypatch, juegos_catalogo):
+    base = make_card(1, "Charizard ex", code="MEW 151", url="https://tcgmatch.cl/1")
+    sellada = make_card(2, "Charizard ex (Build & Battle)", code="MEW 151", url="https://tcgmatch.cl/2")
+    fake = FakeTCGMatchClient(cards=[base, sellada], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Charizard ex", "", codigo_set="MEW 151")
+
+    assert "TCGmatch tiene 2 fichas para este código" in salida
+    assert "*Charizard ex*" in salida
+    assert "*Charizard ex (Build & Battle)*" in salida
+    assert "https://tcgmatch.cl/1" in salida
+    assert "https://tcgmatch.cl/2" in salida
+    # Only the top pick is quoted: 1 search + 3 price credits, never 6.
+    assert fake.price_calls == ["1"]
+
+
+def test_una_sola_ficha_no_muestra_la_lista_de_alternativas(monkeypatch, juegos_catalogo):
+    carta = make_card(1, "Pikachu ex", code="SSP 057", url="https://tcgmatch.cl/1")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Pikachu ex", "", codigo_set="SSP 057")
+
+    assert "fichas para este código" not in salida
+
+
+# --------------------------------------------------------------------------- #
+# The three recognition scenarios required by the spec
+# --------------------------------------------------------------------------- #
+def _recon(**overrides):
+    base = {
+        "juego": "pokemon",
+        "nombre": "Charizard ex",
+        "numero": "151/165",
+        "idioma": "EN",
+        "codigo_set": "MEW 151/165",
+        "tipo_edicion": "Estándar",
+        "acabado_rareza": "Double Rare (ex / V)",
+        "diferencias_visuales": [],
+    }
+    base.update(overrides)
+    return Reconocimiento.desde_payload(base)
+
+
+def test_carta_estandar_en_ingles(monkeypatch, juegos_catalogo):
+    carta = make_card(1, "Charizard ex", code="MEW 151/165", set_name="151", url="https://tcgmatch.cl/x")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price(market=20000, low=15000, high=25000, listings=3))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot.consultar_precios(_recon(idioma="EN"))
+
+    assert "*Carta detectada:* Charizard ex (MEW 151/165)" in salida
+    assert "*Idioma detectado:* Inglés" in salida
+    assert "*Edición / Origen:* Estándar" in salida
+    assert "*Acabado / Rareza:* Double Rare (ex / V)" in salida
+    assert "$20.000 CLP" in salida
+    assert "no separa por idioma" in salida
+    assert fake.search_calls == [("Charizard ex MEW 151/165", {"game": "pokemon", "limit": 10})]
+
+
+def test_carta_estandar_en_espanol(monkeypatch, juegos_catalogo):
+    carta = make_card(1, "Charizard ex", code="MEW 151/165", set_name="151", url="https://tcgmatch.cl/x")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot.consultar_precios(_recon(idioma="Español"))
+
+    assert "*Idioma detectado:* Español" in salida
+    # Same price block: TCGmatch does not split the quote by language.
+    assert "Precio de hoy en TCGmatch (CLP)" in salida
+
+
+def test_carta_promo_svp(monkeypatch, juegos_catalogo):
+    promo = make_card(85, "Pikachu", code="SVP 085", set_name="Scarlet & Violet Promos", url="https://tcgmatch.cl/svp")
+    fake = FakeTCGMatchClient(cards=[promo], price=make_price(market=3500, low=3000, high=4000, listings=2))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    recon = _recon(
+        nombre="Pikachu",
+        numero="085",
+        codigo_set="SVP 085",
+        idioma="ES",
+        tipo_edicion="Black Star Promo",
+        acabado_rareza="Holo",
+    )
+    salida = bot.consultar_precios(recon)
+
+    assert "*Carta detectada:* Pikachu (SVP 085)" in salida
+    assert "*Edición / Origen:* Promo" in salida
+    assert "*Acabado / Rareza:* Holo" in salida
+    assert "$3.500 CLP" in salida
+    assert fake.search_calls == [("Pikachu SVP 085", {"game": "pokemon", "limit": 10})]
+
+
+def test_carta_build_and_battle_con_sello(monkeypatch, juegos_catalogo):
+    sellada = make_card(92, "Eevee", code="SSP 092", set_name="Surging Sparks", url="https://tcgmatch.cl/bb")
+    fake = FakeTCGMatchClient(cards=[sellada], price=make_price(market=1200, low=900, high=1500, listings=5))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    recon = _recon(
+        nombre="Eevee",
+        numero="092",
+        codigo_set="SSP 092",
+        idioma="EN",
+        tipo_edicion="Build & Battle / Prerelease",
+        acabado_rareza="Reverse Holo",
+        diferencias_visuales=["Sello de la expansión estampado en la esquina inferior derecha de la ilustración"],
+    )
+    salida = bot.consultar_precios(recon)
+
+    assert "*Carta detectada:* Eevee (SSP 092)" in salida
+    assert "*Edición / Origen:* Build & Battle / Prerelease" in salida
+    assert "*Acabado / Rareza:* Reverse Holo" in salida
+    assert "*Detalles notables:* Sello de la expansión estampado en la esquina inferior derecha" in salida
+    assert "$1.200 CLP" in salida
+    # The stamp never becomes a second search: one query, one quote.
+    assert len(fake.search_calls) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Catalog rarity vs. vision finish
+# --------------------------------------------------------------------------- #
+def test_rareza_del_catalogo_no_se_repite_si_ya_dijo_el_acabado():
+    carta = make_card(1, "Eevee", code="SSP 092", rarity="Reverse Holo")
+    recon = _recon(nombre="Eevee", codigo_set="SSP 092", acabado_rareza="Reverse Holo")
+
+    bloque = bot._tcgmatch_bloque(carta, make_price(), recon)
+
+    assert "Rareza en catálogo" not in bloque
+
+
+def test_rareza_del_catalogo_aparece_cuando_el_modelo_no_detecto_el_acabado():
+    carta = make_card(1, "Eevee", code="SSP 092", rarity="Double Rare")
+    recon = _recon(nombre="Eevee", codigo_set="SSP 092", acabado_rareza="")
+
+    bloque = bot._tcgmatch_bloque(carta, make_price(), recon)
+
+    assert "Rareza en catálogo: Double Rare" in bloque
+
+
+# --------------------------------------------------------------------------- #
+# Alternatives are listed with the same tolerant code matching as the search
+# --------------------------------------------------------------------------- #
+def test_variantes_con_codigo_tolerante_tambien_se_muestran(monkeypatch, juegos_catalogo):
+    corta = make_card(1, "Pikachu ex", code="SSP 057", url="https://tcgmatch.cl/1")
+    larga = make_card(2, "Pikachu ex (Build & Battle)", code="SSP 057/191", url="https://tcgmatch.cl/2")
+    fake = FakeTCGMatchClient(cards=[corta, larga], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Pikachu ex", "", codigo_set="SSP 057")
+
+    # The search matched both codes tolerantly, so both must be visible.
+    assert "TCGmatch tiene 2 fichas para este código" in salida
+    assert "https://tcgmatch.cl/1" in salida
+    assert "https://tcgmatch.cl/2" in salida
+
+
+def test_sin_codigo_detectado_no_se_afirma_que_haya_varias_fichas(monkeypatch, juegos_catalogo):
+    a = make_card(1, "Charizard", code="BS 4", url="https://tcgmatch.cl/1")
+    b = make_card(2, "Charizard", code="BS 99", url="https://tcgmatch.cl/2")
+    fake = FakeTCGMatchClient(cards=[a, b], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Charizard", "")
+
+    # Different cards, no detected code: there is no "same code" claim to make.
+    assert "fichas para este código" not in salida
+
+
+# --------------------------------------------------------------------------- #
+# identificar_carta: the contract that forces a structured extraction
+# --------------------------------------------------------------------------- #
+def _respuesta_modelo(texto):
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=texto, reasoning=None))])
+
+
+def test_identificar_carta_devuelve_el_dto(monkeypatch):
+    payload = (
+        '{"juego": "pokemon", "nombre": "Charizard ex", "numero": "151/165", "idioma": "EN", '
+        '"codigo_set": "MEW 151/165", "tipo_edicion": "Estándar", '
+        '"acabado_rareza": "Double Rare (ex / V)", "diferencias_visuales": []}'
+    )
+    monkeypatch.setattr(bot.client.chat.completions, "create", lambda **kwargs: _respuesta_modelo(payload))
+
+    recon = bot.identificar_carta("Charizard ex 151/165")
+
+    assert isinstance(recon, Reconocimiento)
+    assert recon.nombre == "Charizard ex"
+    assert recon.codigo_set == "MEW 151/165"
+    assert recon.idioma == "EN"
+
+
+def test_identificar_carta_sin_nombre_no_llega_a_preciar(monkeypatch):
+    monkeypatch.setattr(
+        bot.client.chat.completions,
+        "create",
+        lambda **kwargs: _respuesta_modelo('{"juego": "pokemon", "nombre": "", "numero": ""}'),
+    )
+
+    # Without a name there is nothing to search: the caller shows the retry hint.
+    with pytest.raises(ReconocimientoInvalido):
+        bot.identificar_carta("Charizard ex")
+
+
+def test_identificar_carta_rechaza_una_respuesta_que_no_es_json(monkeypatch):
+    monkeypatch.setattr(
+        bot.client.chat.completions,
+        "create",
+        lambda **kwargs: _respuesta_modelo("La carta es Charizard ex, número 151."),
+    )
+
+    with pytest.raises(Exception):
+        bot.identificar_carta("Charizard ex")
