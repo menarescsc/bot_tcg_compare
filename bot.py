@@ -5,18 +5,33 @@ import base64
 import asyncio
 import threading
 import time
+import unicodedata
 import requests
 from io import BytesIO
+from typing import Optional
 from PIL import Image
 from flask import Flask
 from openai import OpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
+from dotenv import load_dotenv
+
+from tcgmatch import CardPrice, CardSummary, TCGMatchClient, TCGMatchError
+
+# Local development only: reads .env if present. It never overrides variables
+# that the platform (Render) already injected, so production is unaffected.
+load_dotenv()
+
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY") or os.environ.get("NARAROUTER_API_KEY")
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL") or os.environ.get("NARAROUTER_BASE_URL") or "https://openrouter.ai/api/v1"
 PORT = int(os.environ.get("PORT", 10000))
+
+# TCGmatch: the key only lives in the Authorization header (never in a URL).
+# Without TCGMATCH_API_KEY the client reports is_configured=False and every
+# TCGmatch lookup silently falls back to the other price sources.
+TCGMATCH_CLIENT = TCGMatchClient.from_env(timeout=10.0)
 
 client = OpenAI(
     base_url=OPENROUTER_BASE_URL,
@@ -31,7 +46,7 @@ app_web = Flask(__name__)
 
 @app_web.route("/")
 def health_check():
-    return "Bot TCG activo (OpenRouter + TCGdex)", 200
+    return "Bot TCG activo (OpenRouter + TCGdex + TCGmatch)", 200
 
 def iniciar_servidor_web():
     app_web.run(host="0.0.0.0", port=PORT)
@@ -84,6 +99,163 @@ def obtener_dolar_info() -> tuple:
     if _DOLAR_CACHE["valor"]:
         return _DOLAR_CACHE["valor"], _DOLAR_CACHE["fecha"]
     return 950.0, ""
+
+
+# --------------------------------------------------------------------------- #
+# TCGmatch: fuente primaria de precios en CLP, con fallback a las demás
+# --------------------------------------------------------------------------- #
+_TCGMATCH_JUEGOS_TTL = 6 * 3600  # la API también cachea /marketplace/games 6h
+_TCGMATCH_JUEGOS_CACHE = {"juegos": None, "ts": 0.0}
+
+# Juegos que el identificador devuelve y que TCGmatch publica en su catálogo.
+_ALIAS_JUEGOS_TCGMATCH = {
+    "mtg": ("magic", "magicthegathering", "mtg"),
+    "pokemon": ("pokemon",),
+    "yugioh": ("yugioh",),
+    "onepiece": ("onepiece",),
+    "lorcana": ("lorcana",),
+}
+
+
+def _normalizar_token(texto: str) -> str:
+    texto = unicodedata.normalize("NFKD", texto or "").encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", texto.lower())
+
+
+def _tcgmatch_catalogo_juegos():
+    """Lista de juegos del catálogo, cacheada en memoria 6h (1 crédito por ciclo)."""
+    ahora = time.time()
+    cacheado = _TCGMATCH_JUEGOS_CACHE["juegos"]
+    if cacheado is not None and ahora - _TCGMATCH_JUEGOS_CACHE["ts"] < _TCGMATCH_JUEGOS_TTL:
+        return cacheado
+    juegos = list(TCGMATCH_CLIENT.list_games())
+    _TCGMATCH_JUEGOS_CACHE.update(juegos=juegos, ts=ahora)
+    return juegos
+
+
+def _tcgmatch_juego_id(juego: str) -> Optional[str]:
+    """Traduce el juego detectado ('mtg', 'pokemon', ...) al id del catálogo TCGmatch."""
+    objetivo = _normalizar_token(juego)
+    if objetivo not in _ALIAS_JUEGOS_TCGMATCH:
+        return None  # 'otro' y compañía: ni se consulta, ni se gastan créditos
+    candidatos = [c for c in _ALIAS_JUEGOS_TCGMATCH[objetivo] if c] + [objetivo]
+    for juego_api in _tcgmatch_catalogo_juegos():
+        gid = _normalizar_token(juego_api.id)
+        gname = _normalizar_token(juego_api.name)
+        for candidato in candidatos:
+            if candidato == gid or candidato == gname or candidato in gname:
+                return juego_api.id
+    return None
+
+
+def _extraer_numero_carta(numero: str) -> Optional[str]:
+    """'SSP 057', '4/102' o 'BT3-092' -> '57', '4' o '92' (sin ceros a la izquierda)."""
+    numero = (numero or "").strip()
+    if not numero:
+        return None
+    fragmento = numero.split("/")[0]
+    digitos = re.findall(r"\d+", fragmento)
+    if not digitos:
+        return None
+    normalizado = digitos[-1].lstrip("0")
+    return normalizado or "0"
+
+
+def _numero_coincide(carta: CardSummary, numero_buscado: Optional[str]) -> bool:
+    if not numero_buscado:
+        return False
+    tokens = (carta.code or "").split()
+    candidatos = [carta.code or "", tokens[-1] if tokens else ""]
+    for candidato in candidatos:
+        digitos = re.findall(r"\d+", candidato)
+        if not digitos:
+            continue
+        normalizado = digitos[-1].lstrip("0") or "0"
+        if normalizado == numero_buscado:
+            return True
+    return False
+
+
+def _tcgmatch_mejor_carta(carts, nombre: str, numero: str) -> Optional[CardSummary]:
+    """Elige la carta más probable de un resultado de búsqueda. Vacío si no hay candidato."""
+    lista = list(carts)
+    if not lista:
+        return None
+    objetivo = _normalizar_token(nombre)
+    if not objetivo:
+        return None
+    exactas = [c for c in lista if _normalizar_token(c.name) == objetivo]
+    if exactas:
+        pool = exactas
+    else:
+        pool = [c for c in lista if objetivo in _normalizar_token(c.name) or _normalizar_token(c.name) in objetivo]
+    if not pool:
+        return None
+    numero_buscado = _extraer_numero_carta(numero)
+    if numero_buscado:
+        con_numero = [c for c in pool if _numero_coincide(c, numero_buscado)]
+        if con_numero:
+            pool = con_numero
+    solo_cartas = [c for c in pool if c.type == "card"]
+    return (solo_cartas or pool)[0]
+
+
+def _clp(valor) -> str:
+    return f"${int(round(valor)):,}".replace(",", ".")
+
+
+def _md(texto) -> str:
+    """Escapa los caracteres reservados de Markdown legacy de Telegram."""
+    if not texto:
+        return ""
+    return re.sub(r"([_*`\[\]\\])", r"\\\1", str(texto))
+
+
+def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice) -> str:
+    lineas = [f"🇨🇱 *{_md(carta.name)}*"]
+    if carta.set:
+        codigo = f" {_md(carta.code)}" if carta.code else ""
+        lineas.append(f"📦 _Set:_ {_md(carta.set.name)}{codigo}")
+    if carta.rarity:
+        lineas.append(f"🏷️ _Rareza:_ {_md(carta.rarity)}")
+    lineas.append("")
+    lineas.append("💰 *Precio de hoy en TCGmatch (CLP):*")
+    if precio.market is not None:
+        lineas.append(f"• *Mercado:* {_clp(precio.market)} CLP")
+        lineas.append(f"  ↳ _Trade 80%:_ {_clp(precio.market * 0.8)} CLP")
+    if precio.low is not None:
+        lineas.append(f"• *Mínimo:* {_clp(precio.low)} CLP")
+    if precio.high is not None:
+        lineas.append(f"• *Máximo:* {_clp(precio.high)} CLP")
+    lineas.append(f"• _Publicaciones:_ {precio.listings}")
+    if precio.market is None and precio.low is None and precio.high is None:
+        lineas.append("_Sin publicaciones activas en TCGmatch hoy._")
+    if carta.url:
+        lineas.extend(["", f"🔗 [Ver carta en TCGmatch]({carta.url})"])
+    return "\n".join(lineas)
+
+
+def _tcgmatch_precio(juego: str, nombre: str, numero: str) -> Optional[str]:
+    """Precio TCGmatch en CLP. Devuelve None cuando hay que usar las otras fuentes."""
+    if not TCGMATCH_CLIENT.is_configured or not nombre:
+        return None
+    try:
+        game_id = _tcgmatch_juego_id(juego)
+        if not game_id:
+            return None
+        resultado = TCGMATCH_CLIENT.search_cards(nombre, game=game_id, limit=20)
+        carta = _tcgmatch_mejor_carta(resultado.cards, nombre, numero)
+        if carta is None:
+            return None  # 1 crédito gastado en buscar; sin candidato no se paga el precio
+        precio = TCGMATCH_CLIENT.get_card_price(carta.id)
+        if precio.market is None and precio.low is None and precio.high is None:
+            return None  # nadie publica en TCGmatch: siguen las otras fuentes
+        return _tcgmatch_bloque(carta, precio)
+    except (TCGMatchError, ValueError) as exc:
+        # Nunca corta la consulta: fallback a Scryfall / TCGdex / YGOPRODeck.
+        print(f"[tcgmatch] fallback a otras fuentes: {exc}")
+        return None
+
 
 def identificar_carta(contenido, es_imagen=False):
     prompt = (
@@ -156,6 +328,11 @@ def consultar_precios(info: dict) -> str:
     juego = info.get("juego", "otro").lower()
     nombre = info.get("nombre", "").strip()
     numero = info.get("numero", "").strip()
+
+    bloque_tcgmatch = _tcgmatch_precio(juego, nombre, numero)
+    if bloque_tcgmatch:
+        return bloque_tcgmatch
+
     dolar, fecha_dolar = obtener_dolar_info()
     dolar_str = f"{int(round(dolar)):,}".replace(",", ".")
     fecha_str = f" · {fecha_dolar[8:10]}-{fecha_dolar[5:7]}-{fecha_dolar[0:4]}" if len(fecha_dolar) == 10 else ""
@@ -290,6 +467,53 @@ def consultar_precios(info: dict) -> str:
         f"👉 [Ver precios en TCGplayer](https://www.tcgplayer.com/search/all/product?q={busqueda_url})"
     )
 
+def _ids_admin_tcgmatch() -> set:
+    """Telegram user ids autorizados para /tcg_usage (TCGMATCH_ADMIN_USER_IDS)."""
+    crudo = os.environ.get("TCGMATCH_ADMIN_USER_IDS") or ""
+    ids = set()
+    for parte in crudo.split(","):
+        parte = parte.strip()
+        if parte.isdigit():
+            ids.add(int(parte))
+    return ids
+
+
+async def tcg_usage(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Comando administrativo /tcg_usage: consumo del mes (0 créditos de TCGmatch)."""
+    usuario = update.effective_user
+    if not usuario or usuario.id not in _ids_admin_tcgmatch():
+        await update.message.reply_text("⛔ Este comando está reservado para administradores.")
+        return
+    if not TCGMATCH_CLIENT.is_configured:
+        await update.message.reply_text(
+            "⚠️ *TCGmatch no está configurado.*\nDefine `TCGMATCH_API_KEY` para activarlo.",
+            parse_mode="Markdown",
+        )
+        return
+    try:
+        uso = TCGMATCH_CLIENT.get_usage()
+    except TCGMatchError as exc:
+        await update.message.reply_text(
+            f"⚠️ *No pude leer el consumo de TCGmatch.*\n`{exc.code or 'error'}` · request `{exc.request_id or '—'}`",
+            parse_mode="Markdown",
+        )
+        return
+
+    plan = uso.plan
+    porcentaje = (100.0 * uso.credits_used / plan.credits_included) if plan.credits_included else 0.0
+    lineas = [
+        "📊 *Consumo TCGmatch*",
+        f"• _Plan:_ {plan.name} (`{plan.code}`)",
+        f"• _Período:_ {uso.period}",
+        f"• _Usados:_ {uso.credits_used:,} de {plan.credits_included:,} ({porcentaje:.1f}%)".replace(",", "."),
+        f"• _Disponibles:_ {uso.credits_remaining:,}".replace(",", "."),
+    ]
+    if uso.credits_over:
+        lineas.append(f"• _Excedido:_ {uso.credits_over:,}".replace(",", "."))
+    lineas.append(f"• _Llamadas por segundo:_ {plan.rate_limit_per_sec}")
+    await update.message.reply_text("\n".join(lineas), parse_mode="Markdown")
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mensaje_bienvenida = (
         "👋 *¡Bienvenido a Bot TCG Compare!*\n\n"
@@ -330,8 +554,9 @@ def main():
     asyncio.set_event_loop(loop)
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("tcg_usage", tcg_usage))
     app.add_handler(MessageHandler(filters.TEXT | filters.PHOTO, manejar_mensaje))
-    print("Agente TCG (OpenRouter + TCGdex) iniciado correctamente...")
+    print("Agente TCG (OpenRouter + TCGdex + TCGmatch) iniciado correctamente...")
     app.run_polling()
 
 if __name__ == "__main__":
