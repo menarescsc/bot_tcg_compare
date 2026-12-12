@@ -1,0 +1,345 @@
+"""Structured recognition DTO for one card sighting (photo or text).
+
+The vision/text model MUST return a single JSON object with the fields below
+*before* any price lookup runs. The contract is enforced in
+``bot.identificar_carta``: a payload without ``nombre`` is rejected there.
+
+Parsing of the enum fields is deliberately lenient. A classification the model
+got wrong is coerced back to a known value instead of aborting the query,
+because a bad ``tipo_edicion`` must never cost the user their price lookup.
+Only a missing name is fatal: without it there is nothing to search for.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional, Sequence, Tuple
+
+# --------------------------------------------------------------------------- #
+# Allowed values (single source of truth for prompt + validation + rendering)
+# --------------------------------------------------------------------------- #
+IDIOMAS: Tuple[str, ...] = ("ES", "EN", "JP", "Otro")
+
+IDIOMA_ETIQUETA = {
+    "ES": "Español",
+    "EN": "Inglés",
+    "JP": "Japonés",
+    "Otro": "No determinado",
+}
+
+TIPOS_EDICION: Tuple[str, ...] = (
+    "Estándar",
+    "Promo",
+    "Build & Battle / Prerelease",
+    "League / Battle Deck / Tin / Collection",
+    "Play! Pokémon / Prize Pack",
+)
+
+ACABADOS_RAREZA: Tuple[str, ...] = (
+    "Normal (Non-Holo)",
+    "Reverse Holo",
+    "Holo",
+    "Double Rare (ex / V)",
+    "Ultra Rare (Full Art)",
+    "Illustration Rare (IR)",
+    "Special Illustration Rare (SIR)",
+    "Hyper Rare (Gold)",
+    "Master Ball / Poké Ball Holo",
+)
+
+# Finishes for every game that is not Pokémon (Magic, Yu-Gi-Oh!, One Piece,
+# Lorcana). A card never gets dressed in another game's vocabulary: asking a
+# Lightning Bolt for its "Double Rare (ex / V)" would put a lie in the sheet.
+ACABADOS_OTROS_JUEGOS: Tuple[str, ...] = (
+    "Non-Foil",
+    "Foil",
+    "Holo",
+    "Full Art",
+    "Alt Art",
+    "Promo",
+    "Common",
+    "Uncommon",
+    "Rare",
+    "Super Rare",
+    "Ultra Rare",
+    "Secret Rare",
+    "Mythic Rare",
+)
+
+# Pokémon-only finishes, as plain ASCII, rejected outright for other games.
+_ACABADOS_EXCLUSIVOS_POKEMON = frozenset(
+    {
+        "reverse holo",
+        "double rare (ex / v)",
+        "illustration rare (ir)",
+        "special illustration rare (sir)",
+        "hyper rare (gold)",
+        "master ball / poke ball holo",
+    }
+)
+
+# Pokémon-only edition label (the Play! logo exists on no other game).
+_TIPO_EDICION_POKEMON = "Play! Pokémon / Prize Pack"
+
+# Finish rules per vocabulary. Most specific first: every rule would also match
+# its successors ("Reverse Holo" contains "holo", "Ultra Rare" contains "rare").
+_REGLAS_ACABADO_POKEMON: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("master ball", "poke ball", "pokeball"), "Master Ball / Poké Ball Holo"),
+    (("special illustration", "sir"), "Special Illustration Rare (SIR)"),
+    (("illustration", "art rare"), "Illustration Rare (IR)"),
+    (("hyper", "gold"), "Hyper Rare (Gold)"),
+    (("full art", "fullart", "ultra rare"), "Ultra Rare (Full Art)"),
+    (("double rare", "double", "v rare", "ex"), "Double Rare (ex / V)"),
+    (("reverse",), "Reverse Holo"),
+    (("non holo", "nonholo", "non-holo", "normal", "common", "uncommon", "rare"), "Normal (Non-Holo)"),
+    (("holo", "holofoil", "foil"), "Holo"),
+)
+
+_REGLAS_ACABADO_OTROS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("non foil", "nonfoil", "non-foil", "normal"), "Non-Foil"),
+    (("mythic",), "Mythic Rare"),
+    (("secret",), "Secret Rare"),
+    (("super rare",), "Super Rare"),
+    (("ultra rare",), "Ultra Rare"),
+    (("uncommon",), "Uncommon"),
+    (("common",), "Common"),
+    (("alt art", "alternate art", "borderless"), "Alt Art"),
+    (("full art", "fullart"), "Full Art"),
+    (("promo", "promotional"), "Promo"),
+    (("foil",), "Foil"),
+    (("holo", "holofoil"), "Holo"),
+    # No catch-all ("rare" -> "Rare"): Yu-Gi-Oh! "Gold Rare" or Magic "Ultimate
+    # Rare" would be flattened into a rarity they are not. Unknown stays unknown.
+)
+
+# Set codes that only exist as promo families (SVP = Scarlet & Violet Promos,
+# SWSH/SM/XY/BW = the "Black Star" promo lines of each era). Used ONLY as a
+# tie-breaker when the model left ``tipo_edicion`` empty: the model has the
+# artwork, so its explicit answer always wins over this heuristic.
+PREFIXES_PROMO: Tuple[str, ...] = ("SVP", "SWSH", "SM", "XY", "BW")
+
+
+class ReconocimientoInvalido(ValueError):
+    """The model payload cannot be turned into a usable recognition."""
+
+
+# --------------------------------------------------------------------------- #
+# Prompt
+# --------------------------------------------------------------------------- #
+PROMPT_RECONOCIMIENTO = (
+    "Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta que se te muestra o describe.\n"
+    "Responde SOLO con un JSON válido, sin texto adicional ni markdown, con exactamente estas claves:\n"
+    '{\n'
+    '  "juego": "mtg|pokemon|yugioh|onepiece|lorcana|otro",\n'
+    '  "nombre": "nombre exacto de la carta",\n'
+    '  "numero": "número de colección o vacío",\n'
+    '  "idioma": "ES|EN|JP|Otro",\n'
+    '  "codigo_set": "sigla de expansión y número exactos, ej. SSP 057, SVP 085, MEW 151/165, o vacío",\n'
+    '  "tipo_edicion": "Estándar|Promo|Build & Battle / Prerelease|League / Battle Deck / Tin / Collection|Play! Pokémon / Prize Pack",\n'
+    '  "acabado_rareza": "Normal (Non-Holo)|Reverse Holo|Holo|Double Rare (ex / V)|Ultra Rare (Full Art)|'
+    'Illustration Rare (IR)|Special Illustration Rare (SIR)|Hyper Rare (Gold)|Master Ball / Poké Ball Holo",\n'
+    '  "diferencias_visuales": ["marca, sello o número de copyright visible"]\n'
+    "}\n"
+    "Criterios:\n"
+    "- idioma: léelo en el texto de la propia carta. ES si está en español "
+    '("Evoluciona de", "Entrenador", "Fase 1"); EN si está en inglés '
+    '("Evolves from", "Trainer", "Stage 1"); JP si es japonés; "Otro" si el texto no se puede leer.\n'
+    '- codigo_set: la sigla y el número impresos en la carta, juntos y tal cual (ej. "SSP 057").\n'
+    '- tipo_edicion: "Promo" si trae estrella negra PROMO o código de set promo (SVP, SWSH, SM, XY, BW); '
+    '"Build & Battle / Prerelease" si tiene el sello/estampa del logo de la expansión en la esquina inferior '
+    'derecha de la ilustración o es una promo numerada de kit de prelanzamiento; '
+    '"League / Battle Deck / Tin / Collection" si es una impresión de mazo preconstruido, lata, caja o colección '
+    "(incluye la no-holo de una carta que suele ser holo y el Cosmos Holo de lata); "
+    '"Play! Pokémon / Prize Pack" si tiene el logo de Play! Pokémon estampado en la ilustración; '
+    '"Estándar" si es una carta regular de expansión.\n'
+    "- acabado_rareza: el acabado y la rareza que se ven en la carta (borde, foil, arte). "
+    "Si el juego NO es Pokémon, usa en lugar de la lista anterior uno de: "
+    "Non-Foil|Foil|Holo|Full Art|Alt Art|Promo|Common|Uncommon|Rare|Super Rare|Ultra Rare|Secret Rare|Mythic Rare, "
+    "y nunca valores exclusivos de Pokémon (Reverse Holo, Double Rare (ex / V), IR, SIR, Hyper Rare, Master Ball). "
+    "Del mismo modo, en tipo_edicion nunca uses 'Play! Pokémon / Prize Pack' si el juego no es Pokémon.\n"
+    "- diferencias_visuales: solo marcas que afecten el valor o identifiquen el origen "
+    "(sello, número de copyright, borde, ilustración alternativa). Usa [] si no hay ninguna.\n"
+)
+
+
+# --------------------------------------------------------------------------- #
+# Text helpers
+# --------------------------------------------------------------------------- #
+def _ascii(texto: Any) -> str:
+    """Lowercase, accent-free, non-ascii-stripped form used for every comparison."""
+    if not isinstance(texto, str):
+        return ""
+    return unicodedata.normalize("NFKD", texto).encode("ascii", "ignore").decode("ascii").lower().strip()
+
+
+def _contiene(texto: str, *fragmentos: str) -> bool:
+    """Substring match with word edges: 'tin' matches 'Tin' but not 'latin'."""
+    for fragmento in fragmentos:
+        patron = r"(?<![a-z])" + re.escape(fragmento) + r"(?![a-z])"
+        if re.search(patron, texto):
+            return True
+    return False
+
+
+def _coincide_enum(texto: str, valores: Sequence[str]) -> Optional[str]:
+    objetivo = _ascii(texto)
+    for valor in valores:
+        if objetivo == _ascii(valor):
+            return valor
+    return None
+
+
+def normalizar_idioma(valor: Any) -> str:
+    """Any language hint ('Español', 'en', 'japanese') -> one of IDIOMAS."""
+    texto = _ascii(valor)
+    if texto in ("es", "esp", "espanol", "spanish", "castellano"):
+        return "ES"
+    if texto in ("en", "eng", "english", "ingles"):
+        return "EN"
+    if texto in ("jp", "jpn", "japones", "japanese", "japon"):
+        return "JP"
+    return "Otro"
+
+
+def normalizar_tipo_edicion(valor: Any = "", juego: str = "pokemon", *, codigo_set: str = "") -> str:
+    """Coerce a model answer into one of TIPOS_EDICION ('' when unreadable).
+
+    The artwork wins when the model answered; the promo set-code heuristic only
+    fills the gap when it did not (see PREFIXES_PROMO). An empty result means
+    "not detected" — never a guess dressed up as "Estándar".
+    """
+    es_pokemon = _ascii(juego) == "pokemon"
+    texto = _ascii(valor)
+    resultado = ""
+    if texto:
+        exacto = _coincide_enum(texto, TIPOS_EDICION)
+        if exacto:
+            resultado = exacto
+        elif _contiene(texto, "prize", "play pokemon", "play!"):
+            resultado = _TIPO_EDICION_POKEMON
+        # Before the "battle deck" family: "Build & Battle" also contains "battle".
+        elif _contiene(texto, "build", "prerelease", "pre release", "prelanzamiento", "sello", "stamped", "sellada"):
+            resultado = "Build & Battle / Prerelease"
+        elif _contiene(texto, "league", "battle deck", "tin", "collection", "coleccion", "cosmos holo", "preconstructed", "preconstruido"):
+            resultado = "League / Battle Deck / Tin / Collection"
+        elif _contiene(texto, "promo", "black star", "estrella negra", "svp"):
+            resultado = "Promo"
+        elif _contiene(texto, "standard", "estandar", "regular", "base"):
+            resultado = "Estándar"
+
+    if not resultado:
+        particulas = (codigo_set or "").strip().split()
+        if particulas and particulas[0].upper() in PREFIXES_PROMO:
+            resultado = "Promo"
+
+    if resultado == _TIPO_EDICION_POKEMON and not es_pokemon:
+        return ""
+    return resultado
+
+
+def normalizar_acabado(valor: Any, juego: str = "pokemon") -> str:
+    """Coerce a model answer into the finish vocabulary of that game.
+
+    Returns '' when unreadable. Pokémon-only finishes are rejected for every
+    other game so a Magic or Yu-Gi-Oh! card is never dressed in Pokémon terms.
+    """
+    texto = _ascii(valor)
+    if not texto:
+        return ""
+    es_pokemon = _ascii(juego) == "pokemon"
+    if not es_pokemon:
+        if texto in _ACABADOS_EXCLUSIVOS_POKEMON:
+            return ""
+        # Token-level rejection: the model rarely echoes the enum value verbatim.
+        if _contiene(
+            texto,
+            "reverse",
+            "double rare",
+            "illustration rare",
+            "special illustration",
+            "hyper rare",
+            "master ball",
+            "poke ball",
+        ):
+            return ""
+        exacto = _coincide_enum(texto, ACABADOS_OTROS_JUEGOS)
+        if exacto:
+            return exacto
+        for claves, resultado in _REGLAS_ACABADO_OTROS:
+            if _contiene(texto, *claves):
+                return resultado
+        return ""
+
+    exacto = _coincide_enum(texto, ACABADOS_RAREZA)
+    if exacto:
+        return exacto
+    for claves, resultado in _REGLAS_ACABADO_POKEMON:
+        if _contiene(texto, *claves):
+            return resultado
+    return ""
+
+
+def _lista_textos(valor: Any) -> Tuple[str, ...]:
+    """Accept ['a', 'b'], 'a; b' or 'a\\nb'; drop blanks."""
+    if valor is None:
+        return ()
+    if isinstance(valor, str):
+        crudos: Sequence[Any] = re.split(r"[;\n|]", valor)
+    elif isinstance(valor, (list, tuple)):
+        crudos = valor
+    else:
+        crudos = (valor,)
+    return tuple(str(item).strip() for item in crudos if str(item).strip())
+
+
+def _texto(valor: Any) -> str:
+    return valor.strip() if isinstance(valor, str) else ""
+
+
+# --------------------------------------------------------------------------- #
+# DTO
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class Reconocimiento:
+    """Everything the bot knows about a card *before* it asks for a price."""
+
+    juego: str = "otro"
+    nombre: str = ""
+    numero: str = ""
+    idioma: str = "Otro"
+    codigo_set: str = ""
+    tipo_edicion: str = ""
+    acabado_rareza: str = ""
+    diferencias_visuales: Tuple[str, ...] = field(default=())
+
+    @classmethod
+    def desde_payload(cls, payload: Any) -> "Reconocimiento":
+        """Build the DTO from raw model JSON. Never raises on a bad enum value."""
+        if not isinstance(payload, Mapping):
+            raise ReconocimientoInvalido(
+                f"se esperaba un objeto JSON y llegó {type(payload).__name__}"
+            )
+
+        codigo_set = " ".join(_texto(payload.get("codigo_set")).split())
+        juego = _ascii(payload.get("juego")) or "otro"
+        return cls(
+            juego=juego,
+            nombre=_texto(payload.get("nombre")),
+            numero=_texto(payload.get("numero")),
+            idioma=normalizar_idioma(payload.get("idioma")),
+            codigo_set=codigo_set,
+            tipo_edicion=normalizar_tipo_edicion(payload.get("tipo_edicion"), juego, codigo_set=codigo_set),
+            acabado_rareza=normalizar_acabado(payload.get("acabado_rareza"), juego),
+            diferencias_visuales=_lista_textos(payload.get("diferencias_visuales")),
+        )
+
+    @property
+    def idioma_etiqueta(self) -> str:
+        return IDIOMA_ETIQUETA.get(self.idioma, IDIOMA_ETIQUETA["Otro"])
+
+    @property
+    def codigo_o_numero(self) -> str:
+        """Collector reference shown to the user: set code first, number as fallback."""
+        return self.codigo_set or self.numero
