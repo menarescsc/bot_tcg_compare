@@ -9,6 +9,7 @@ import pytest
 
 import bot
 from reconocimiento import Reconocimiento, ReconocimientoInvalido
+from tcgmatch_pagina import PrecioIdioma
 from tcgmatch import (
     CardPrice,
     CardSummary,
@@ -877,3 +878,69 @@ def test_listas_de_modelo_tienen_ids_verificables():
         assert len(ids) == len(set(ids)), f"duplicate model id in {ids}"
         for modelo in ids:
             assert re.fullmatch(r"[\w.-]+/[\w.-]+(?::free)?", modelo), modelo
+
+
+# --------------------------------------------------------------------------- #
+# Per-language price table (read from the product page, not the API)
+# --------------------------------------------------------------------------- #
+def _desglose():
+    return (
+        PrecioIdioma(idioma="Español", mercado=10000, minimo=5400, maximo=16000, vendedores=15),
+        PrecioIdioma(idioma="Inglés", mercado=12999, minimo=8000, maximo=15000, vendedores=7),
+    )
+
+
+def test_el_desglose_por_idioma_se_muestra_y_marca_el_detectado():
+    carta = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                      set_name="Miscellaneous Cards & Products", url="https://tcgmatch.cl/41466")
+    recon = _recon(nombre="Team Rocket's Mimikyu", codigo_set="DRR 087/182", idioma="EN")
+
+    bloque = bot._tcgmatch_bloque(
+        carta, make_price(market=10000, low=5400, high=16000, listings=22), recon, None, _desglose()
+    )
+
+    assert "💱 *Precio por idioma en TCGmatch:*" in bloque
+    assert "• Español: Mercado $10.000 · Mín $5.400 · Máx $16.000 · 15 vendedores" in bloque
+    assert (
+        "• Inglés: Mercado $12.999 · Mín $8.000 · Máx $15.000 · 7 vendedores ← _idioma detectado_"
+        in bloque
+    )
+    # The old disclaimer claimed TCGmatch separates nothing by language.
+    assert "no separa por idioma" not in bloque
+    assert "agrupa todos los idiomas" in bloque
+
+
+def test_sin_desglose_se_mantiene_el_aviso_de_idioma():
+    carta = make_card(1, "Pikachu ex", code="SSP 057", url="https://tcgmatch.cl/1")
+
+    bloque = bot._tcgmatch_bloque(carta, make_price(), _recon())
+
+    assert "TCGmatch no separa por idioma" in bloque
+    assert "Precio por idioma" not in bloque
+
+
+def test_tcgmatch_precio_trae_el_desglose_de_la_pagina(monkeypatch, juegos_catalogo):
+    carta = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                      set_name="Miscellaneous Cards & Products", url="https://tcgmatch.cl/41466")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price(market=10000, low=5400, high=16000, listings=22))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+    visto = {}
+    monkeypatch.setattr(bot, "leer_precios_por_idioma", lambda url: (visto.update(url=url), _desglose())[1])
+
+    salida = bot._tcgmatch_precio("pokemon", "Team Rocket's Mimikyu", "", codigo_set="087/182")
+
+    assert visto["url"] == "https://tcgmatch.cl/41466"
+    assert "Precio por idioma" in salida
+
+
+def test_un_desglose_que_falla_no_rompe_la_cotizacion(monkeypatch, juegos_catalogo):
+    carta = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                      set_name="Miscellaneous Cards & Products", url="https://tcgmatch.cl/41466")
+    fake = FakeTCGMatchClient(cards=[carta], price=make_price(market=10000))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+    monkeypatch.setattr(bot, "leer_precios_por_idioma", lambda url: None)
+
+    salida = bot._tcgmatch_precio("pokemon", "Team Rocket's Mimikyu", "", codigo_set="087/182")
+
+    assert "Precio por idioma" not in salida
+    assert "$10.000 CLP" in salida

@@ -7,7 +7,7 @@ import time
 import unicodedata
 import requests
 from io import BytesIO
-from typing import Optional
+from typing import Optional, Tuple
 from PIL import Image
 from flask import Flask
 from openai import OpenAI
@@ -17,6 +17,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, filters, C
 from dotenv import load_dotenv
 
 from tcgmatch import CardPrice, CardSummary, TCGMatchClient, TCGMatchError
+from tcgmatch_pagina import PrecioIdioma, leer_precios_por_idioma
 from reconocimiento import (
     PROMPT_RECONOCIMIENTO,
     Reconocimiento,
@@ -373,7 +374,9 @@ def _mismo_dato(izquierdo: str, derecho: str) -> bool:
     return a == b or a in b or b in a
 
 
-def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reconocimiento] = None, alternativas: Optional[list] = None) -> str:
+def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reconocimiento] = None,
+                     alternativas: Optional[list] = None,
+                     desglose: Optional[Tuple[PrecioIdioma, ...]] = None) -> str:
     """Structured card sheet: what was detected, then the CLP price of today."""
     recon = recon or Reconocimiento(juego=carta.game.id, nombre=carta.name, codigo_set=carta.code or "")
     nombre = recon.nombre or carta.name
@@ -382,9 +385,16 @@ def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reco
     lineas = [f"🃏 *Carta detectada:* {_md(nombre)}" + (f" ({_md(codigo)})" if codigo else "")]
     if carta.set:
         lineas.append(f"🗂️ _Set:_ {_md(carta.set.name)}")
-    # TCGmatch publishes no language field: say so instead of implying it knows.
+    # TCGmatch publishes no language field on the API: say what the number is.
     lineas.append(f"🗣 *Idioma detectado:* {recon.idioma_etiqueta}")
-    lineas.append("_TCGmatch no separa por idioma en su catálogo: el precio de abajo agrupa todas las publicaciones de esta ficha._")
+    if desglose:
+        lineas.append(
+            "_El precio de abajo agrupa todos los idiomas; el desglose por idioma está al final._"
+        )
+    else:
+        lineas.append(
+            "_TCGmatch no separa por idioma en su catálogo: el precio de abajo agrupa todas las publicaciones de esta ficha._"
+        )
     lineas.append(f"🏷️ *Edición / Origen:* {_md(recon.tipo_edicion or 'No detectado')}")
     lineas.append(f"✨ *Acabado / Rareza:* {_md(recon.acabado_rareza or 'No detectado')}")
 
@@ -427,6 +437,24 @@ def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reco
     lineas.append(f"• _Publicaciones:_ {precio.listings}")
     if precio.market is None and precio.low is None and precio.high is None:
         lineas.append("_Sin publicaciones activas en TCGmatch hoy._")
+
+    if desglose:
+        lineas.append("")
+        lineas.append("💱 *Precio por idioma en TCGmatch:*")
+        for fila in desglose:
+            partes = []
+            if fila.mercado is not None:
+                partes.append(f"Mercado {_clp(fila.mercado)}")
+            if fila.minimo is not None:
+                partes.append(f"Mín {_clp(fila.minimo)}")
+            if fila.maximo is not None:
+                partes.append(f"Máx {_clp(fila.maximo)}")
+            vendedores = ""
+            if fila.vendedores:
+                vendedores = f" · {fila.vendedores} vendedor" + ("es" if fila.vendedores != 1 else "")
+            marca = " ← _idioma detectado_" if fila.idioma == recon.idioma_etiqueta else ""
+            lineas.append(f"• {_md(fila.idioma)}: {' · '.join(partes)}{vendedores}{marca}")
+
     if carta.url:
         lineas.extend(["", f"🔗 [Ver publicaciones en TCGmatch]({carta.url})"])
     return "\n".join(lineas)
@@ -457,7 +485,9 @@ def _tcgmatch_precio(juego: str, nombre: str, numero: str, *, codigo_set: str = 
         # _codigos_coinciden): show them all instead of picking a printing in
         # silence. Without a detected code there is no "same code" claim to make.
         alternativas = candidatos if (codigo_set and carta.code and len(candidatos) > 1) else None
-        return _tcgmatch_bloque(carta, precio, recon, alternativas)
+        # 0 credits, one GET to the same page we link to; None on any failure.
+        desglose = leer_precios_por_idioma(carta.url)
+        return _tcgmatch_bloque(carta, precio, recon, alternativas, desglose)
     except (TCGMatchError, ValueError) as exc:
         # Nunca corta la consulta: fallback a Scryfall / TCGdex / YGOPRODeck.
         print(f"[tcgmatch] fallback a otras fuentes: {exc}")
