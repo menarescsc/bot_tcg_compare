@@ -125,9 +125,10 @@ PREFIXES_PROMO: Tuple[str, ...] = ("SVP", "SWSH", "SM", "XY", "BW")
 # prerelease, league, tin) leídas como si fueran el código de la expansión.
 # Una carta que reporta una de estas como ``codigo_set`` es una impresión de
 # producto aunque el modelo diga "Estándar": la estampa está en la foto.
+# Checked against GET /v1/marketplace/games/pokemon/sets (183 real codes):
+# PRE is NOT here on purpose — it is "SV: Prismatic Evolutions".
 SIGLAS_EDICION: Dict[str, str] = {
     "PRI": "Build & Battle / Prerelease",
-    "PRE": "Build & Battle / Prerelease",
     "PRERELEASE": "Build & Battle / Prerelease",
     "PREREL": "Build & Battle / Prerelease",
     "PRELANZAMIENTO": "Build & Battle / Prerelease",

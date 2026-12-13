@@ -213,11 +213,21 @@ def test_sigla_de_estampa_nunca_se_le_como_estandar():
     on a Build & Battle prerelease. The payload contradicts itself — no set
     exists with sigla PRI — so the stamp wins.
     """
-    for sigla in ("PRI", "PRE", "PRERELEASE", "PREREL"):
+    for sigla in ("PRI", "PRERELEASE", "PREREL"):
         assert normalizar_tipo_edicion("Estándar", codigo_set=f"{sigla} 087/182") == "Build & Battle / Prerelease"
         assert normalizar_tipo_edicion("", codigo_set=f"{sigla} 087/182") == "Build & Battle / Prerelease"
     assert normalizar_tipo_edicion("Estándar", codigo_set="TIN 057") == "League / Battle Deck / Tin / Collection"
     assert normalizar_tipo_edicion("Estándar", codigo_set="LEAGUE 057") == "League / Battle Deck / Tin / Collection"
+
+
+def test_pre_es_un_set_real_y_no_se_confunde_con_prerelease():
+    """PRE is 'SV: Prismatic Evolutions' in TCGmatch's catalog (183 codes).
+
+    Guarding it as a prerelease stamp would force every Prismatic Evolutions
+    card read as 'Estándar' onto the wrong ficha.
+    """
+    assert normalizar_tipo_edicion("Estándar", codigo_set="PRE 079/175") == "Estándar"
+    assert normalizar_tipo_edicion("", codigo_set="PRE 079/175") == ""
 
 
 def test_la_respuesta_expresa_del_modelo_gana_a_la_sigla_de_estampa():

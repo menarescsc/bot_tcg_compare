@@ -629,6 +629,67 @@ def test_el_payload_real_pri_como_estandar_cotiza_la_prerelease(monkeypatch, jue
     assert "↳ _Precio de:_ *Team Rocket's Mimikyu (Prerelease)*" in salida
 
 
+def test_el_codigo_del_encabezado_sale_del_json_de_tcgmatch():
+    """The API's ``set.code`` + ``code`` win over the model's ``codigo_set``.
+
+    Production returned ``(PRI 087/182)`` in the header — the stamp the model
+    read — while the search payload already carries the real ficha data.
+    """
+    carta = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                      set_name="Miscellaneous Cards & Products", set_code="MCAP")
+    recon = _recon(nombre="Team Rocket's Mimikyu", codigo_set="PRI 087/182", tipo_edicion="Estándar")
+
+    bloque = bot._tcgmatch_bloque(carta, make_price(market=10000), recon)
+
+    assert "*Carta detectada:* Team Rocket's Mimikyu (MCAP 087/182)" in bloque
+    assert "PRI" not in bloque
+
+
+def test_un_codigo_con_sigla_ya_impresa_no_se_duplica():
+    """'SSP 057' already carries the sigla: never render 'SSP SSP 057'."""
+    carta = make_card(123456, "Pikachu ex", code="SSP 057",
+                      set_name="Surging Sparks", set_code="SSP")
+
+    bloque = bot._tcgmatch_bloque(carta, make_price(), _recon(nombre="Pikachu ex", codigo_set="SSP 057"))
+
+    assert "*Carta detectada:* Pikachu ex (SSP 057)" in bloque
+    assert "SSP SSP" not in bloque
+
+
+def test_la_sigla_de_estampa_no_se_envia_a_la_busqueda(monkeypatch, juegos_catalogo):
+    """'PRI 087/182' returns 0 results against the real API: search by name
+    (one credit), but the collector number still filters the list."""
+    estandar = make_card(28536, "Team Rocket's Mimikyu", code="087/182",
+                         set_name="SV10: Destined Rivals", set_code="DRI")
+    prerelease = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                           set_name="Miscellaneous Cards & Products", set_code="MCAP",
+                           url="https://tcgmatch.cl/41466")
+    otro_numero = make_card(26854, "Team Rocket's Mimikyu - 097/217", code="097/217",
+                            set_name="ME: Ascended Heroes", set_code="ASC")
+    fake = FakeTCGMatchClient(cards=[estandar, prerelease, otro_numero], price=make_price(market=10000))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    original = fake.search_cards
+
+    def _search_como_la_api_real(q, **kwargs):
+        if "PRI" in q.upper():
+            return SimpleNamespace(cards=[], pagination=SimpleNamespace(total=0))
+        return original(q, **kwargs)
+
+    fake.search_cards = _search_como_la_api_real
+
+    recon = _recon(nombre="Team Rocket's Mimikyu", numero="087/182",
+                   codigo_set="PRI 087/182", tipo_edicion="Estándar")
+    salida = bot._tcgmatch_precio("pokemon", "Team Rocket's Mimikyu", "087/182",
+                                  codigo_set="PRI 087/182", recon=recon)
+
+    assert fake.search_calls == [("Team Rocket's Mimikyu", {"game": "pokemon", "limit": 10})]
+    assert fake.price_calls == ["41466"]
+    # Only this code's fichas are offered: the 097/217 printing is not one.
+    assert "tiene 2 fichas" in salida
+    assert "097/217" not in salida
+
+
 # --------------------------------------------------------------------------- #
 # The three recognition scenarios required by the spec
 # --------------------------------------------------------------------------- #

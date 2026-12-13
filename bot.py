@@ -20,6 +20,7 @@ from tcgmatch import CardPrice, CardSummary, TCGMatchClient, TCGMatchError
 from tcgmatch_pagina import PrecioIdioma, leer_precios_por_idioma
 from reconocimiento import (
     PROMPT_RECONOCIMIENTO,
+    SIGLAS_EDICION,
     Reconocimiento,
     ReconocimientoInvalido,
     extraer_json,
@@ -330,7 +331,13 @@ def _tcgmatch_buscar(nombre: str, codigo_set: str, game_id: str) -> list:
     different printing under the user's code would be a lie, and the other price
     sources (TCGdex / Scryfall / YGOPRODeck) pick the query up from there.
     """
-    consulta = f"{nombre} {codigo_set}".strip() if codigo_set else nombre
+    sigla, _ = _partes_codigo(codigo_set)
+    # The model read a product stamp as the set code: the combined query can
+    # only return nothing (production: 'PRI 087/182' -> 0 results -> a wasted
+    # credit and a second call). Search by name — filtering still runs on the
+    # collector number below, so only this code's fichas survive.
+    es_estampa = bool(sigla and sigla in SIGLAS_EDICION)
+    consulta = nombre if es_estampa else (f"{nombre} {codigo_set}".strip() if codigo_set else nombre)
     candidatos = list(TCGMATCH_CLIENT.search_cards(consulta, game=game_id, limit=10).cards)
     if not codigo_set:
         return candidatos
@@ -340,6 +347,8 @@ def _tcgmatch_buscar(nombre: str, codigo_set: str, game_id: str) -> list:
     exactos = [c for c in candidatos if _codigos_coinciden(c.code, codigo_set)]
     if exactos:
         return exactos
+    if es_estampa:
+        return []  # the name query already ran: repeating it changes nothing
 
     candidatos = list(TCGMATCH_CLIENT.search_cards(nombre, game=game_id, limit=10).cards)
     exactos = [c for c in candidatos if _codigos_coinciden(c.code, codigo_set)]
@@ -374,13 +383,30 @@ def _mismo_dato(izquierdo: str, derecho: str) -> bool:
     return a == b or a in b or b in a
 
 
+def _codigo_de_ficha(carta: CardSummary) -> str:
+    """'DRI 087/182' built from the API's own ``set.code`` + ``code``.
+
+    The search payload is the source of truth for the printed code; the
+    model's ``codigo_set`` is only the search key (it read a prerelease
+    stamp as 'PRI 087/182' in production). A ``code`` that already carries
+    the sigla ('SSP 057') is returned as is.
+    """
+    numero = (carta.code or "").strip()
+    if not numero:
+        return ""
+    sigla = ((carta.set.code if carta.set else None) or "").strip()
+    if sigla and not numero.upper().startswith(sigla.upper()):
+        return f"{sigla} {numero}"
+    return numero
+
+
 def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reconocimiento] = None,
                      alternativas: Optional[list] = None,
                      desglose: Optional[Tuple[PrecioIdioma, ...]] = None) -> str:
     """Structured card sheet: what was detected, then the CLP price of today."""
     recon = recon or Reconocimiento(juego=carta.game.id, nombre=carta.name, codigo_set=carta.code or "")
     nombre = recon.nombre or carta.name
-    codigo = recon.codigo_set or carta.code or ""
+    codigo = _codigo_de_ficha(carta) or recon.codigo_set or ""
 
     lineas = [f"🃏 *Carta detectada:* {_md(nombre)}" + (f" ({_md(codigo)})" if codigo else "")]
     if carta.set:
