@@ -551,8 +551,51 @@ def test_la_ficha_de_la_expansion_detectada_gana_sobre_el_set_generico():
     elegida = bot._tcgmatch_mejor_carta([misc, drr], "Team Rocket's Mimikyu", "", sigla="DRR")
 
     assert elegida.id == "2"
-    # Without a detected set code there is nothing to prefer: first match stands.
+    # No edition detected: no edition preference applies, first match stands.
     assert bot._tcgmatch_mejor_carta([misc, drr], "Team Rocket's Mimikyu", "").id == "1"
+
+
+def test_la_edicion_detectada_elige_entre_expansion_y_misc():
+    """Same number, two editions, 30x apart: the edition must decide."""
+    estandar = make_card(28536, "Team Rocket's Mimikyu", code="087/182",
+                         set_name="SV10: Destined Rivals", set_code="DRI")
+    prerelease = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                           set_name="Miscellaneous Cards & Products", set_code="MCAP")
+    staff = make_card(41471, "Team Rocket's Mimikyu (Prerelease) [Staff]", code="087/182",
+                      set_name="Miscellaneous Cards & Products", set_code="MCAP")
+    pool = [estandar, prerelease, staff]
+
+    for edicion in ("Build & Battle / Prerelease", "League / Battle Deck / Tin / Collection"):
+        elegida = bot._tcgmatch_mejor_carta(pool, "Team Rocket's Mimikyu", "", "DRR", edicion)
+        assert elegida.id == "41466", edicion
+
+    # Read as a regular expansion printing: the standard ficha.
+    elegida = bot._tcgmatch_mejor_carta(pool, "Team Rocket's Mimikyu", "", "DRR", "Estándar")
+    assert elegida.id == "28536"
+
+
+def test_con_edicion_prerelease_el_precio_sale_de_la_ficha_misc(monkeypatch, juegos_catalogo):
+    estandar = make_card(28536, "Team Rocket's Mimikyu", code="087/182",
+                         set_name="SV10: Destined Rivals", set_code="DRI", url="https://tcgmatch.cl/28536")
+    prerelease = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                           set_name="Miscellaneous Cards & Products", set_code="MCAP",
+                           url="https://tcgmatch.cl/41466")
+    fake = FakeTCGMatchClient(cards=[estandar, prerelease], price=make_price(market=8000))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    recon = _recon(
+        nombre="Team Rocket's Mimikyu",
+        numero="087/182",
+        codigo_set="DRR 087/182",
+        tipo_edicion="Build & Battle / Prerelease",
+    )
+    salida = bot.consultar_precios(recon)
+
+    assert fake.price_calls == ["41466"]
+    assert (
+        "↳ _Precio de:_ *Team Rocket's Mimikyu (Prerelease)* · 087/182 "
+        "— Miscellaneous Cards & Products" in salida
+    )
 
 
 # --------------------------------------------------------------------------- #

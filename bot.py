@@ -241,16 +241,23 @@ def _codigos_coinciden(codigo_api: Optional[str], codigo_detectado: str) -> bool
     return num_izq == num_der
 
 
-def _tcgmatch_mejor_carta(carts, nombre: str, numero: str, sigla: Optional[str] = None) -> Optional[CardSummary]:
+def _tcgmatch_mejor_carta(carts, nombre: str, numero: str, sigla: Optional[str] = None,
+                          edicion: str = "") -> Optional[CardSummary]:
     """Elige la carta más probable de un resultado de búsqueda. Vacío si no hay candidato.
 
-    ``sigla`` is the detected set code ('SSP'): among equally good name/number
-    matches, a ficha filed under that set wins, so a catch-all set like
-    'Miscellaneous Cards & Products' never gets quoted over the real expansion.
+    The edition filter runs FIRST: the regular printing and the catch-all
+    'Miscellaneous' product share a name and a collector number, so name
+    matching alone would always drop the variant. Then ``sigla`` picks the
+    expansion. A filter that matches nothing leaves the pool untouched.
     """
     lista = list(carts)
     if not lista:
         return None
+    if edicion:
+        es_producto = _edicion_es_producto(edicion)
+        misma_edicion = [c for c in lista if _ficha_es_producto(c) == es_producto]
+        if misma_edicion:
+            lista = misma_edicion
     objetivo = _normalizar_token(nombre)
     if not objetivo:
         return None
@@ -283,6 +290,32 @@ def _set_coincide(carta: CardSummary, sigla: str) -> bool:
     # No set code exposed: fall back to the card code's own sigla.
     sigla_carta, _ = _partes_codigo(carta.code or "")
     return bool(sigla_carta) and sigla_carta == sigla.strip().upper()
+
+
+# TCGmatch files every printing that is not part of an expansion (prerelease
+# kits, league decks, tins, blisters) under a catch-all set. Those fichas can
+# cost an order of magnitude more than the regular printing of the same number.
+_SET_GENERICO = "miscellaneous"
+_NOMBRES_PRODUCTO = ("prerelease", "pre release", "build and battle", "league", "battle deck", "staff")
+
+
+def _ficha_es_producto(carta: CardSummary) -> bool:
+    """True for a printing kept outside the expansion (prerelease, league, tin)."""
+    if any(marca in _normalizar_dato(carta.name) for marca in _NOMBRES_PRODUCTO):
+        return True
+    return _SET_GENERICO in _normalizar_dato(carta.set.name if carta.set else "")
+
+
+def _edicion_es_producto(tipo_edicion: str) -> bool:
+    """True when the vision model read a non-expansion printing.
+
+    ``Promo`` is excluded: promos carry their own set code (SVP, SWSH...), so
+    they are matched by sigla, not by the catch-all set.
+    """
+    texto = _normalizar_dato(tipo_edicion)
+    if not texto or texto == "estandar" or texto == "promo":
+        return False
+    return True
 
 
 def _tcgmatch_buscar(nombre: str, codigo_set: str, game_id: str) -> list:
@@ -414,7 +447,7 @@ def _tcgmatch_precio(juego: str, nombre: str, numero: str, *, codigo_set: str = 
         if not candidatos:
             return None  # 1-2 créditos gastados en buscar; sin candidato no se paga el precio
         sigla, _ = _partes_codigo(codigo_set)
-        carta = _tcgmatch_mejor_carta(candidatos, nombre, numero, sigla)
+        carta = _tcgmatch_mejor_carta(candidatos, nombre, numero, sigla, recon.tipo_edicion)
         if carta is None:
             return None
         precio = TCGMATCH_CLIENT.get_card_price(carta.id)
