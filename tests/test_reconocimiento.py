@@ -55,12 +55,15 @@ def test_prompt_pide_todos_los_campos_de_la_tarea():
     assert "Stage 1" in PROMPT_RECONOCIMIENTO
     # Edition markers: promo codes, the Build & Battle stamp and Play! Pokémon.
     assert "SVP, SWSH, SM, XY, BW" in PROMPT_RECONOCIMIENTO
-    assert "esquina inferior derecha" in PROMPT_RECONOCIMIENTO
+    assert "estampa o sello de kit adicional" in PROMPT_RECONOCIMIENTO
     assert "Play! Pokémon" in PROMPT_RECONOCIMIENTO
     # The printed expansion symbol names the set; it is not a value-affecting mark.
     assert "NO incluyas el símbolo de expansión" in PROMPT_RECONOCIMIENTO
     # The edition logo sits on either side depending on the product.
     assert "revisa ambos lados" in PROMPT_RECONOCIMIENTO
+    # A product stamp is never a set code, and never a standard expansion card.
+    assert "nunca uses palabras de estampas o sellos" in PROMPT_RECONOCIMIENTO
+    assert "nunca lo marques si la carta trae además una estampa" in PROMPT_RECONOCIMIENTO
 
 
 # --------------------------------------------------------------------------- #
@@ -201,6 +204,29 @@ def test_promo_por_codigo_de_set_solo_si_el_modelo_no_opino():
 
 def test_codigo_de_set_normal_no_se_vuelve_promo_por_el_prefijo():
     assert normalizar_tipo_edicion("", codigo_set="SUM 1/149") == ""
+
+
+def test_sigla_de_estampa_nunca_se_le_como_estandar():
+    """The model read the prerelease stamp as the code and called it Estándar.
+
+    Real case: ``{"codigo_set": "PRI 087/182", "tipo_edicion": "Estándar"}``
+    on a Build & Battle prerelease. The payload contradicts itself — no set
+    exists with sigla PRI — so the stamp wins.
+    """
+    for sigla in ("PRI", "PRE", "PRERELEASE", "PREREL"):
+        assert normalizar_tipo_edicion("Estándar", codigo_set=f"{sigla} 087/182") == "Build & Battle / Prerelease"
+        assert normalizar_tipo_edicion("", codigo_set=f"{sigla} 087/182") == "Build & Battle / Prerelease"
+    assert normalizar_tipo_edicion("Estándar", codigo_set="TIN 057") == "League / Battle Deck / Tin / Collection"
+    assert normalizar_tipo_edicion("Estándar", codigo_set="LEAGUE 057") == "League / Battle Deck / Tin / Collection"
+
+
+def test_la_respuesta_expresa_del_modelo_gana_a_la_sigla_de_estampa():
+    # The stamp heuristic only overrides ''/'Estándar': an explicit answer wins.
+    assert normalizar_tipo_edicion("Promo", codigo_set="PRI 087/182") == "Promo"
+    assert normalizar_tipo_edicion("Build & Battle / Prerelease", codigo_set="PRI 087/182") == "Build & Battle / Prerelease"
+    # A real expansion code is never touched.
+    assert normalizar_tipo_edicion("Estándar", codigo_set="DRR 087/182") == "Estándar"
+    assert normalizar_tipo_edicion("Estándar", codigo_set="SVP 085") == "Estándar"
 
 
 # --------------------------------------------------------------------------- #

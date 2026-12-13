@@ -16,7 +16,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 # --------------------------------------------------------------------------- #
 # Allowed values (single source of truth for prompt + validation + rendering)
@@ -121,6 +121,20 @@ _REGLAS_ACABADO_OTROS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
 # artwork, so its explicit answer always wins over this heuristic.
 PREFIXES_PROMO: Tuple[str, ...] = ("SVP", "SWSH", "SM", "XY", "BW")
 
+# Siglas que NO existen como set: salen de estampas de producto (sello de
+# prerelease, league, tin) leídas como si fueran el código de la expansión.
+# Una carta que reporta una de estas como ``codigo_set`` es una impresión de
+# producto aunque el modelo diga "Estándar": la estampa está en la foto.
+SIGLAS_EDICION: Dict[str, str] = {
+    "PRI": "Build & Battle / Prerelease",
+    "PRE": "Build & Battle / Prerelease",
+    "PRERELEASE": "Build & Battle / Prerelease",
+    "PREREL": "Build & Battle / Prerelease",
+    "PRELANZAMIENTO": "Build & Battle / Prerelease",
+    "LEAGUE": "League / Battle Deck / Tin / Collection",
+    "TIN": "League / Battle Deck / Tin / Collection",
+}
+
 
 class ReconocimientoInvalido(ValueError):
     """The model payload cannot be turned into a usable recognition."""
@@ -148,14 +162,18 @@ PROMPT_RECONOCIMIENTO = (
     "- idioma: léelo en el texto de la propia carta. ES si está en español "
     '("Evoluciona de", "Entrenador", "Fase 1"); EN si está en inglés '
     '("Evolves from", "Trainer", "Stage 1"); JP si es japonés; "Otro" si el texto no se puede leer.\n'
-    '- codigo_set: la sigla y el número impresos en la carta, juntos y tal cual (ej. "SSP 057").\n'
+    '- codigo_set: la sigla y el número impresos en la carta, juntos y tal cual (ej. "SSP 057"). '
+    'La sigla es SOLO la del set (ej. DRR en "DRR 087/182"): nunca uses palabras de estampas o sellos '
+    '(Prerelease, PRI, PRE, League, Tin) como sigla; si no encuentras la del set, escribe solo el número.\n'
     '- tipo_edicion: "Promo" si trae estrella negra PROMO o código de set promo (SVP, SWSH, SM, XY, BW); '
-    '"Build & Battle / Prerelease" si tiene el sello/estampa del logo de la expansión en la esquina inferior '
-    'derecha de la ilustración o es una promo numerada de kit de prelanzamiento; '
+    '"Build & Battle / Prerelease" si tiene una estampa o sello de kit adicional (la palabra Prerelease, '
+    'un sello del Build & Battle) en cualquier posición de la carta —que no sea el símbolo de expansión normal— '
+    'o es una promo numerada de kit de prelanzamiento; '
     '"League / Battle Deck / Tin / Collection" si es una impresión de mazo preconstruido, lata, caja o colección '
     "(incluye la no-holo de una carta que suele ser holo y el Cosmos Holo de lata); "
     '"Play! Pokémon / Prize Pack" si tiene el logo de Play! Pokémon estampado en la ilustración; '
-    '"Estándar" si es una carta regular de expansión. '
+    '"Estándar" si es una carta regular de expansión; nunca lo marques si la carta trae además una estampa '
+    'que no sea el símbolo de expansión. '
     'El logo o sello de edición puede estar a la izquierda o a la derecha: revisa ambos lados antes de decidir.\n'
     "- acabado_rareza: el acabado y la rareza que se ven en la carta (borde, foil, arte). "
     "Si el juego NO es Pokémon, usa en lugar de la lista anterior uno de: "
@@ -235,10 +253,16 @@ def normalizar_tipo_edicion(valor: Any = "", juego: str = "pokemon", *, codigo_s
         elif _contiene(texto, "standard", "estandar", "regular", "base"):
             resultado = "Estándar"
 
-    if not resultado:
-        particulas = (codigo_set or "").strip().split()
-        if particulas and particulas[0].upper() in PREFIXES_PROMO:
-            resultado = "Promo"
+    # The model read a product stamp as the set code while calling the card
+    # "Estándar": the payload contradicts itself and the stamp on the artwork
+    # is the harder evidence.
+    particulas = (codigo_set or "").strip().split()
+    sigla = particulas[0].upper() if particulas else ""
+    if sigla in SIGLAS_EDICION and resultado in ("", "Estándar"):
+        resultado = SIGLAS_EDICION[sigla]
+
+    if not resultado and sigla in PREFIXES_PROMO:
+        resultado = "Promo"
 
     if resultado == _TIPO_EDICION_POKEMON and not es_pokemon:
         return ""

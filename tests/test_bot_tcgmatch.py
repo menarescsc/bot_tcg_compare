@@ -599,6 +599,36 @@ def test_con_edicion_prerelease_el_precio_sale_de_la_ficha_misc(monkeypatch, jue
     )
 
 
+def test_el_payload_real_pri_como_estandar_cotiza_la_prerelease(monkeypatch, juegos_catalogo):
+    """Regression: the model read the prerelease stamp as code 'PRI'.
+
+    Payload actually returned by the vision model for a Build & Battle
+    prerelease: ``codigo_set="PRI 087/182"`` with ``tipo_edicion="Estándar"``.
+    No set exists with sigla PRI, so the stamp decides and the $10.000
+    Misc ficha is quoted instead of the $225 expansion printing.
+    """
+    estandar = make_card(28536, "Team Rocket's Mimikyu", code="087/182",
+                         set_name="SV10: Destined Rivals", set_code="DRI", url="https://tcgmatch.cl/28536")
+    prerelease = make_card(41466, "Team Rocket's Mimikyu (Prerelease)", code="087/182",
+                           set_name="Miscellaneous Cards & Products", set_code="MCAP",
+                           url="https://tcgmatch.cl/41466")
+    fake = FakeTCGMatchClient(cards=[estandar, prerelease], price=make_price(market=10000))
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    recon = _recon(
+        nombre="Team Rocket's Mimikyu",
+        numero="087/182",
+        codigo_set="PRI 087/182",
+        tipo_edicion="Estándar",
+    )
+
+    assert recon.tipo_edicion == "Build & Battle / Prerelease"
+    salida = bot.consultar_precios(recon)
+
+    assert fake.price_calls == ["41466"]
+    assert "↳ _Precio de:_ *Team Rocket's Mimikyu (Prerelease)*" in salida
+
+
 # --------------------------------------------------------------------------- #
 # The three recognition scenarios required by the spec
 # --------------------------------------------------------------------------- #
