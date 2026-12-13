@@ -155,7 +155,8 @@ PROMPT_RECONOCIMIENTO = (
     '"League / Battle Deck / Tin / Collection" si es una impresión de mazo preconstruido, lata, caja o colección '
     "(incluye la no-holo de una carta que suele ser holo y el Cosmos Holo de lata); "
     '"Play! Pokémon / Prize Pack" si tiene el logo de Play! Pokémon estampado en la ilustración; '
-    '"Estándar" si es una carta regular de expansión.\n'
+    '"Estándar" si es una carta regular de expansión. '
+    'El logo o sello de edición puede estar a la izquierda o a la derecha: revisa ambos lados antes de decidir.\n'
     "- acabado_rareza: el acabado y la rareza que se ven en la carta (borde, foil, arte). "
     "Si el juego NO es Pokémon, usa en lugar de la lista anterior uno de: "
     "Non-Foil|Foil|Holo|Full Art|Alt Art|Promo|Common|Uncommon|Rare|Super Rare|Ultra Rare|Secret Rare|Mythic Rare, "

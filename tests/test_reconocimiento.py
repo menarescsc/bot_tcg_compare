@@ -57,6 +57,10 @@ def test_prompt_pide_todos_los_campos_de_la_tarea():
     assert "SVP, SWSH, SM, XY, BW" in PROMPT_RECONOCIMIENTO
     assert "esquina inferior derecha" in PROMPT_RECONOCIMIENTO
     assert "Play! Pokémon" in PROMPT_RECONOCIMIENTO
+    # The printed expansion symbol names the set; it is not a value-affecting mark.
+    assert "NO incluyas el símbolo de expansión" in PROMPT_RECONOCIMIENTO
+    # The edition logo sits on either side depending on the product.
+    assert "revisa ambos lados" in PROMPT_RECONOCIMIENTO
 
 
 # --------------------------------------------------------------------------- #

@@ -241,8 +241,13 @@ def _codigos_coinciden(codigo_api: Optional[str], codigo_detectado: str) -> bool
     return num_izq == num_der
 
 
-def _tcgmatch_mejor_carta(carts, nombre: str, numero: str) -> Optional[CardSummary]:
-    """Elige la carta más probable de un resultado de búsqueda. Vacío si no hay candidato."""
+def _tcgmatch_mejor_carta(carts, nombre: str, numero: str, sigla: Optional[str] = None) -> Optional[CardSummary]:
+    """Elige la carta más probable de un resultado de búsqueda. Vacío si no hay candidato.
+
+    ``sigla`` is the detected set code ('SSP'): among equally good name/number
+    matches, a ficha filed under that set wins, so a catch-all set like
+    'Miscellaneous Cards & Products' never gets quoted over the real expansion.
+    """
     lista = list(carts)
     if not lista:
         return None
@@ -262,7 +267,22 @@ def _tcgmatch_mejor_carta(carts, nombre: str, numero: str) -> Optional[CardSumma
         if con_numero:
             pool = con_numero
     solo_cartas = [c for c in pool if c.type == "card"]
-    return (solo_cartas or pool)[0]
+    pool = solo_cartas or pool
+    if sigla:
+        de_la_sigla = [c for c in pool if _set_coincide(c, sigla)]
+        if de_la_sigla:
+            pool = de_la_sigla
+    return pool[0]
+
+
+def _set_coincide(carta: CardSummary, sigla: str) -> bool:
+    """True when the ficha is filed under the detected expansion code."""
+    codigo_set = (carta.set.code if carta.set else None) or ""
+    if codigo_set:
+        return codigo_set.strip().upper() == sigla.strip().upper()
+    # No set code exposed: fall back to the card code's own sigla.
+    sigla_carta, _ = _partes_codigo(carta.code or "")
+    return bool(sigla_carta) and sigla_carta == sigla.strip().upper()
 
 
 def _tcgmatch_buscar(nombre: str, codigo_set: str, game_id: str) -> list:
@@ -349,6 +369,8 @@ def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reco
         lineas.append(f"⚠️ *TCGmatch tiene {len(alternativas)} fichas para este código:*")
         for alt in alternativas:
             etiqueta = f"*{_md(alt.name)}*" + (f" · {_md(alt.code)}" if alt.code else "")
+            if alt.set and alt.set.name:
+                etiqueta += f" · {_md(alt.set.name)}"
             # Only one ficha is quoted (see _tcgmatch_precio): mark which one.
             marcada = " 💰" if alt.id == carta.id else ""
             lineas.append(
@@ -359,6 +381,8 @@ def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reco
     lineas.append("💰 *Precio de hoy en TCGmatch (CLP):*")
     if varias_fichas:
         cotizada = f"*{_md(carta.name)}*" + (f" · {_md(carta.code)}" if carta.code else "")
+        if carta.set and carta.set.name:
+            cotizada += f" — {_md(carta.set.name)}"
         lineas.append(f"↳ _Precio de:_ {cotizada}")
     if precio.market is not None:
         lineas.append(f"• *Mercado:* {_clp(precio.market)} CLP")
@@ -389,7 +413,8 @@ def _tcgmatch_precio(juego: str, nombre: str, numero: str, *, codigo_set: str = 
         candidatos = _tcgmatch_buscar(nombre, codigo_set, game_id)
         if not candidatos:
             return None  # 1-2 créditos gastados en buscar; sin candidato no se paga el precio
-        carta = _tcgmatch_mejor_carta(candidatos, nombre, numero)
+        sigla, _ = _partes_codigo(codigo_set)
+        carta = _tcgmatch_mejor_carta(candidatos, nombre, numero, sigla)
         if carta is None:
             return None
         precio = TCGMATCH_CLIENT.get_card_price(carta.id)

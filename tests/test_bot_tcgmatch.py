@@ -20,13 +20,17 @@ from tcgmatch import (
 )
 
 
-def make_card(card_id, name, *, code=None, type_="card", set_name=None, rarity=None, url=None, game="pokemon"):
+def make_card(card_id, name, *, code=None, type_="card", set_name=None, set_code=None, rarity=None, url=None, game="pokemon"):
     return CardSummary(
         id=str(card_id),
         name=name,
         type=type_,
         game=Game(id=game, name=game.title()),
-        set=None if set_name is None else SetRef(id="set-1", name=set_name, code=(code or "").split()[0] if code else None),
+        set=None if set_name is None else SetRef(
+            id="set-1",
+            name=set_name,
+            code=set_code if set_code is not None else ((code or "").split()[0] if code else None),
+        ),
         code=code,
         rarity=rarity,
         image=None,
@@ -522,6 +526,33 @@ def test_el_precio_declara_que_ficha_se_cotizo(monkeypatch, juegos_catalogo):
     assert "• *Team Rocket's Mimikyu (Prerelease)* · DRR 087/182 — [ver ficha](https://tcgmatch.cl/41466)" in salida
     # Attribution, not a price per ficha: still a single price call.
     assert fake.price_calls == ["1"]
+
+
+def test_el_precio_declara_la_edicion_de_la_ficha_cotizada(monkeypatch, juegos_catalogo):
+    """Each alternative carries its own set, so a wrong edition is visible."""
+    base = make_card(1, "Charizard ex", code="MEW 151", set_name="Destined Rivals")
+    otra = make_card(2, "Charizard ex (Build & Battle)", code="MEW 151", set_name="Miscellaneous Cards & Products")
+    fake = FakeTCGMatchClient(cards=[base, otra], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Charizard ex", "", codigo_set="MEW 151")
+
+    assert "↳ _Precio de:_ *Charizard ex* · MEW 151 — Destined Rivals" in salida
+    assert "· Miscellaneous Cards & Products" in salida
+
+
+def test_la_ficha_de_la_expansion_detectada_gana_sobre_el_set_generico():
+    """A catch-all set must never win over the expansion the card was read as."""
+    misc = make_card(1, "Team Rocket's Mimikyu", code="DRR 087/182",
+                     set_name="Miscellaneous Cards & Products", set_code="MISC")
+    drr = make_card(2, "Team Rocket's Mimikyu", code="DRR 087/182",
+                    set_name="Destined Rivals", set_code="DRR")
+
+    elegida = bot._tcgmatch_mejor_carta([misc, drr], "Team Rocket's Mimikyu", "", sigla="DRR")
+
+    assert elegida.id == "2"
+    # Without a detected set code there is nothing to prefer: first match stands.
+    assert bot._tcgmatch_mejor_carta([misc, drr], "Team Rocket's Mimikyu", "").id == "1"
 
 
 # --------------------------------------------------------------------------- #
