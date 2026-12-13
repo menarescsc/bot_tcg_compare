@@ -669,24 +669,38 @@ def test_identificar_carta_devuelve_el_dto(monkeypatch):
     assert recon.idioma == "EN"
 
 
-def test_identificar_carta_sin_nombre_no_llega_a_preciar(monkeypatch):
+def test_identificar_carta_sin_nombre_degrada_al_texto_del_usuario(monkeypatch):
     monkeypatch.setattr(
         bot.client.chat.completions,
         "create",
         lambda **kwargs: _respuesta_modelo('{"juego": "pokemon", "nombre": "", "numero": ""}'),
     )
 
-    # Without a name there is nothing to search: the caller shows the retry hint.
-    with pytest.raises(ReconocimientoInvalido):
-        bot.identificar_carta("Charizard ex")
+    # No name from the model: the user's own query is still searchable.
+    recon = bot.identificar_carta("Charizard ex 151/165")
+    assert isinstance(recon, Reconocimiento)
+    assert recon.nombre == "Charizard ex 151/165"
 
 
-def test_identificar_carta_rechaza_una_respuesta_que_no_es_json(monkeypatch):
+def test_identificar_carta_respuesta_sin_json_degrada_al_texto_del_usuario(monkeypatch):
     monkeypatch.setattr(
         bot.client.chat.completions,
         "create",
         lambda **kwargs: _respuesta_modelo("La carta es Charizard ex, número 151."),
     )
 
-    with pytest.raises(Exception):
-        bot.identificar_carta("Charizard ex")
+    recon = bot.identificar_carta("Charizard ex")
+    assert isinstance(recon, Reconocimiento)
+    assert recon.nombre == "Charizard ex"
+
+
+def test_identificar_carta_eco_del_esquema_no_se_toma_por_nombre(monkeypatch):
+    """A schema echo like '{"nombre": "..."}' must not be treated as a sighting."""
+    monkeypatch.setattr(
+        bot.client.chat.completions,
+        "create",
+        lambda **kwargs: _respuesta_modelo('{"juego": "mtg|pokemon", "nombre": "..."}'),
+    )
+
+    recon = bot.identificar_carta("Lightning Bolt")
+    assert recon.nombre == "Lightning Bolt"

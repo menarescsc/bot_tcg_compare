@@ -1,6 +1,5 @@
 ﻿import os
 import re
-import json
 import base64
 import asyncio
 import threading
@@ -22,6 +21,8 @@ from reconocimiento import (
     PROMPT_RECONOCIMIENTO,
     Reconocimiento,
     ReconocimientoInvalido,
+    extraer_json,
+    nombre_usable,
 )
 
 # Local development only: reads .env if present. It never overrides variables
@@ -379,8 +380,9 @@ def _tcgmatch_precio(juego: str, nombre: str, numero: str, *, codigo_set: str = 
 def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
     """Ask the model for a structured sighting and validate it before pricing.
 
-    Returns a :class:`Reconocimiento`; raises when the model refuses to name the
-    card, because there is nothing to search for without a name.
+    Returns a :class:`Reconocimiento`. When no model can name the card, falls
+    back to the raw text query (so the user still gets a search) and only
+    raises when there is nothing to search for at all.
     """
     prompt = PROMPT_RECONOCIMIENTO
     
@@ -434,16 +436,26 @@ def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
             if not texto and hasattr(msg, "reasoning") and msg.reasoning:
                 texto = str(msg.reasoning).strip()
 
-            match = re.search(r"\{.*\}", texto, re.DOTALL)
-            if match:
-                recon = Reconocimiento.desde_payload(json.loads(match.group(0)))
-                if not recon.nombre:
-                    raise ReconocimientoInvalido("el modelo no devolvio un nombre de carta")
+            payload = extraer_json(texto)
+            if payload is None:
+                ultimo_error = ValueError("No se pudo interpretar el formato de la carta.")
+                continue
+
+            recon = Reconocimiento.desde_payload(payload)
+            if nombre_usable(recon.nombre):
                 return recon
-            ultimo_error = ValueError("No se pudo interpretar el formato de la carta.")
+            # Structured but nameless (or a schema echo): try the next model.
+            ultimo_error = ReconocimientoInvalido("el modelo no devolvio un nombre de carta")
         except Exception as e:
             ultimo_error = e
             continue
+
+    # No model produced a usable sighting. For text queries the user's own
+    # words are still searchable; for photos there is nothing to fall back to.
+    if not es_imagen:
+        texto_usuario = str(contenido).strip()
+        if nombre_usable(texto_usuario):
+            return Reconocimiento(nombre=texto_usuario)
 
     raise ultimo_error
 

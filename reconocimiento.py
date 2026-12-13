@@ -12,6 +12,7 @@ Only a missing name is fatal: without it there is nothing to search for.
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -130,7 +131,8 @@ class ReconocimientoInvalido(ValueError):
 # --------------------------------------------------------------------------- #
 PROMPT_RECONOCIMIENTO = (
     "Eres un experto en juegos de cartas coleccionables (TCG). Identifica la carta que se te muestra o describe.\n"
-    "Responde SOLO con un JSON válido, sin texto adicional ni markdown, con exactamente estas claves:\n"
+    "Responde SOLO con un JSON válido, sin texto adicional ni markdown, con exactamente estas claves "
+    '(la del nombre es "nombre", nunca "name"):\n'
     '{\n'
     '  "juego": "mtg|pokemon|yugioh|onepiece|lorcana|otro",\n'
     '  "nombre": "nombre exacto de la carta",\n'
@@ -295,7 +297,86 @@ def _lista_textos(valor: Any) -> Tuple[str, ...]:
 
 
 def _texto(valor: Any) -> str:
-    return valor.strip() if isinstance(valor, str) else ""
+    if isinstance(valor, str):
+        return valor.strip()
+    if isinstance(valor, (list, tuple)):
+        return " ".join(_texto(item) for item in valor).strip()
+    if isinstance(valor, dict):
+        return " ".join(_texto(item) for item in valor.values()).strip()
+    return ""
+
+
+_CLAVES_ESPERADAS = frozenset(
+    {"nombre", "name", "juego", "numero", "codigo_set", "idioma", "tipo_edicion"}
+)
+
+
+def _tiene_claves_utiles(obj: dict) -> bool:
+    """True when the object looks like a card payload, not a wrapper."""
+    return bool(_CLAVES_ESPERADAS & obj.keys())
+
+
+def extraer_json(texto: Any) -> Optional[dict]:
+    """Extrae un objeto JSON del texto devuelto por el modelo.
+
+    Tolera prosa alrededor del JSON, vallas de markdown, JSON embebido
+    en objetos anidados ({"card": {...}}) y comas finales.
+    Devuelve None si no hay objeto JSON recuperable.
+    """
+    if isinstance(texto, dict):
+        return texto
+    if not isinstance(texto, str) or not texto.strip():
+        return None
+
+    # 1) El texto completo es JSON válido.
+    try:
+        obj = json.loads(texto)
+        if isinstance(obj, dict) and _tiene_claves_utiles(obj):
+            return obj
+        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+            return obj[0]
+    except Exception:
+        pass
+
+    decoder = json.JSONDecoder()
+
+    # 2) JSON embebido en prosa: escaneo desde cada '{'.
+    for match in re.finditer(r"\{", texto):
+        try:
+            obj, _ = decoder.raw_decode(texto, match.start())
+        except Exception:
+            continue
+        if isinstance(obj, dict) and _tiene_claves_utiles(obj):
+            return obj
+        if isinstance(obj, list) and obj and isinstance(obj[0], dict):
+            return obj[0]
+
+    # 3) JSON anidado dentro de un objeto ({"card": {...}}).
+    for match in re.finditer(r"\{", texto):
+        try:
+            obj, _ = decoder.raw_decode(texto, match.start())
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            for valor in obj.values():
+                if isinstance(valor, dict) and valor and _tiene_claves_utiles(valor):
+                    return valor
+                if isinstance(valor, list) and valor and isinstance(valor[0], dict):
+                    return valor[0]
+
+    return None
+
+
+def nombre_usable(nombre: str) -> bool:
+    """False for empty values and schema echoes like '...' or 'mtg|pokemon'."""
+    limpio = (nombre or "").strip()
+    if not limpio:
+        return False
+    if set(limpio) <= {".", " ", "\t"}:
+        return False
+    if "|" in limpio:
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -317,6 +398,8 @@ class Reconocimiento:
     @classmethod
     def desde_payload(cls, payload: Any) -> "Reconocimiento":
         """Build the DTO from raw model JSON. Never raises on a bad enum value."""
+        if isinstance(payload, str):
+            payload = extraer_json(payload)
         if not isinstance(payload, Mapping):
             raise ReconocimientoInvalido(
                 f"se esperaba un objeto JSON y llegó {type(payload).__name__}"
@@ -324,9 +407,11 @@ class Reconocimiento:
 
         codigo_set = " ".join(_texto(payload.get("codigo_set")).split())
         juego = _ascii(payload.get("juego")) or "otro"
+        # Some models answer with the English key "name"; accept it as an alias.
+        nombre = _texto(payload.get("nombre")) or _texto(payload.get("name"))
         return cls(
             juego=juego,
-            nombre=_texto(payload.get("nombre")),
+            nombre=nombre,
             numero=_texto(payload.get("numero")),
             idioma=normalizar_idioma(payload.get("idioma")),
             codigo_set=codigo_set,
