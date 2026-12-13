@@ -343,15 +343,23 @@ def _tcgmatch_bloque(carta: CardSummary, precio: CardPrice, recon: Optional[Reco
     if detalles:
         lineas.append(f"🔍 *Detalles notables:* {_md(' · '.join(detalles))}")
 
-    if alternativas and len(alternativas) > 1:
+    varias_fichas = bool(alternativas) and len(alternativas) > 1
+    if varias_fichas:
         lineas.append("")
         lineas.append(f"⚠️ *TCGmatch tiene {len(alternativas)} fichas para este código:*")
         for alt in alternativas:
             etiqueta = f"*{_md(alt.name)}*" + (f" · {_md(alt.code)}" if alt.code else "")
-            lineas.append(f"• {etiqueta} — [ver ficha]({alt.url})" if alt.url else f"• {etiqueta}")
+            # Only one ficha is quoted (see _tcgmatch_precio): mark which one.
+            marcada = " 💰" if alt.id == carta.id else ""
+            lineas.append(
+                f"• {etiqueta}{marcada} — [ver ficha]({alt.url})" if alt.url else f"• {etiqueta}{marcada}"
+            )
 
     lineas.append("")
     lineas.append("💰 *Precio de hoy en TCGmatch (CLP):*")
+    if varias_fichas:
+        cotizada = f"*{_md(carta.name)}*" + (f" · {_md(carta.code)}" if carta.code else "")
+        lineas.append(f"↳ _Precio de:_ {cotizada}")
     if precio.market is not None:
         lineas.append(f"• *Mercado:* {_clp(precio.market)} CLP")
         lineas.append(f"  ↳ _Trade 80%:_ {_clp(precio.market * 0.8)} CLP")

@@ -162,7 +162,10 @@ PROMPT_RECONOCIMIENTO = (
     "y nunca valores exclusivos de Pokémon (Reverse Holo, Double Rare (ex / V), IR, SIR, Hyper Rare, Master Ball). "
     "Del mismo modo, en tipo_edicion nunca uses 'Play! Pokémon / Prize Pack' si el juego no es Pokémon.\n"
     "- diferencias_visuales: solo marcas que afecten el valor o identifiquen el origen "
-    "(sello, número de copyright, borde, ilustración alternativa). Usa [] si no hay ninguna.\n"
+    "(número de copyright, borde, ilustración alternativa, sello estampado encima de la ilustración). "
+    "NO incluyas el símbolo de expansión impreso en la carta (la marca que identifica el set, p. ej. la de "
+    "Destined Rivals): está en todas las cartas del set y el set ya se reporta aparte. "
+    "Usa [] si no hay ninguna.\n"
 )
 
 

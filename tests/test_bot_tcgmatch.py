@@ -501,6 +501,27 @@ def test_una_sola_ficha_no_muestra_la_lista_de_alternativas(monkeypatch, juegos_
     salida = bot._tcgmatch_precio("pokemon", "Pikachu ex", "", codigo_set="SSP 057")
 
     assert "fichas para este código" not in salida
+    # One ficha needs no attribution line.
+    assert "↳ _Precio de:_" not in salida
+
+
+def test_el_precio_declara_que_ficha_se_cotizo(monkeypatch, juegos_catalogo):
+    """Three fichas share the code: the number must name the one it came from."""
+    base = make_card(1, "Team Rocket's Mimikyu", code="DRR 087/182", url="https://tcgmatch.cl/28536")
+    pre = make_card(2, "Team Rocket's Mimikyu (Prerelease)", code="DRR 087/182", url="https://tcgmatch.cl/41466")
+    staff = make_card(3, "Team Rocket's Mimikyu (Prerelease) [Staff]", code="DRR 087/182", url="https://tcgmatch.cl/41471")
+    fake = FakeTCGMatchClient(cards=[base, pre, staff], price=make_price())
+    monkeypatch.setattr(bot, "TCGMATCH_CLIENT", fake)
+
+    salida = bot._tcgmatch_precio("pokemon", "Team Rocket's Mimikyu", "", codigo_set="DRR 087/182")
+
+    assert "TCGmatch tiene 3 fichas para este código" in salida
+    assert "↳ _Precio de:_ *Team Rocket's Mimikyu* · DRR 087/182" in salida
+    # The list points at the priced ficha and leaves the others unmarked.
+    assert "• *Team Rocket's Mimikyu* · DRR 087/182 💰 — [ver ficha](https://tcgmatch.cl/28536)" in salida
+    assert "• *Team Rocket's Mimikyu (Prerelease)* · DRR 087/182 — [ver ficha](https://tcgmatch.cl/41466)" in salida
+    # Attribution, not a price per ficha: still a single price call.
+    assert fake.price_calls == ["1"]
 
 
 # --------------------------------------------------------------------------- #
