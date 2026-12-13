@@ -704,3 +704,81 @@ def test_identificar_carta_eco_del_esquema_no_se_toma_por_nombre(monkeypatch):
 
     recon = bot.identificar_carta("Lightning Bolt")
     assert recon.nombre == "Lightning Bolt"
+
+
+# --------------------------------------------------------------------------- #
+# identificar_carta por imagen: compression, model ids and the no-fallback path
+# --------------------------------------------------------------------------- #
+def _foto_ancha(ancho=4000, alto=3000):
+    from PIL import Image
+
+    return Image.new("RGB", (ancho, alto), (200, 30, 30))
+
+
+def test_preparar_imagen_acota_el_lado_maximo():
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    b64 = bot._preparar_imagen(_foto_ancha())
+    with Image.open(BytesIO(base64.b64decode(b64))) as reabierta:
+        assert max(reabierta.size) <= bot.LADO_MAXIMO_IMAGEN
+        assert reabierta.size[0] / reabierta.size[1] == pytest.approx(4000 / 3000, rel=0.01)
+
+
+def test_preparar_imagen_no_agranda_fotos_chicas():
+    import base64
+    from io import BytesIO
+
+    from PIL import Image
+
+    b64 = bot._preparar_imagen(_foto_ancha(640, 480))
+    with Image.open(BytesIO(base64.b64decode(b64))) as reabierta:
+        assert reabierta.size == (640, 480)
+
+
+def test_identificar_carta_por_imagen_envia_una_imagen_comprimida(monkeypatch):
+    payload = (
+        '{"juego": "pokemon", "nombre": "Charizard ex", "numero": "151/165", '
+        '"codigo_set": "MEW 151/165", "idioma": "EN"}'
+    )
+    capturado = {}
+
+    def create(**kwargs):
+        capturado.update(kwargs)
+        return _respuesta_modelo(payload)
+
+    monkeypatch.setattr(bot.client.chat.completions, "create", create)
+
+    recon = bot.identificar_carta(_foto_ancha(), es_imagen=True)
+
+    assert recon.nombre == "Charizard ex"
+    url = capturado["messages"][0]["content"][1]["image_url"]["url"]
+    assert url.startswith("data:image/jpeg;base64,")
+    # A raw 4000x3000 photo would be several MB of base64; compression keeps it small.
+    assert len(url) < 1_500_000
+
+
+def test_identificar_carta_por_imagen_sin_nombre_no_inventa_una_fallback(monkeypatch):
+    """Photos have no user text to fall back to: all models failing must raise."""
+    monkeypatch.setattr(
+        bot.client.chat.completions,
+        "create",
+        lambda **kwargs: _respuesta_modelo('{"juego": "pokemon", "nombre": ""}'),
+    )
+
+    with pytest.raises(ReconocimientoInvalido):
+        bot.identificar_carta(_foto_ancha(640, 480), es_imagen=True)
+
+
+def test_listas_de_modelo_tienen_ids_verificables():
+    """Every id must look like vendor/model(:free); a typo fails 404 at runtime."""
+    import re
+
+    for lista in (bot.MODELOS_IMAGEN, bot.MODELOS_TEXTO):
+        assert lista, "empty model list"
+        ids = [modelo for modelo, _ in lista]
+        assert len(ids) == len(set(ids)), f"duplicate model id in {ids}"
+        for modelo in ids:
+            assert re.fullmatch(r"[\w.-]+/[\w.-]+(?::free)?", modelo), modelo

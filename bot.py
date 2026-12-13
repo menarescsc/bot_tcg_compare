@@ -25,6 +25,27 @@ from reconocimiento import (
     nombre_usable,
 )
 
+# Model ids verified against GET https://openrouter.ai/api/v1/models. A wrong
+# id fails 404 on every request, so never invent one: check `data[].id` first.
+MODELOS_IMAGEN = (
+    ("google/gemma-4-26b-a4b-it:free", True),
+    ("google/gemma-4-31b-it:free", True),
+    ("meta/muse-ember-1.1:free", True),
+    ("nvidia/nemotron-3.5-super-vl:free", True),
+    ("openrouter/free", False),
+)
+MODELOS_TEXTO = (
+    ("google/gemma-4-26b-a4b-it:free", True),
+    ("nvidia/nemotron-3.5-lightning:free", False),
+    ("meta/muse-ember-1.1:free", True),
+    ("nvidia/nemotron-3.5-super-vl:free", True),
+    ("openrouter/free", False),
+)
+
+# Phone photos are ~12MP; sent raw they become multi-MB base64 payloads that
+# upstream providers reject. Vision models downscale internally anyway.
+LADO_MAXIMO_IMAGEN = 2048
+
 # Local development only: reads .env if present. It never overrides variables
 # that the platform (Render) already injected, so production is unaffected.
 load_dotenv()
@@ -377,6 +398,16 @@ def _tcgmatch_precio(juego: str, nombre: str, numero: str, *, codigo_set: str = 
         return None
 
 
+def _preparar_imagen(img) -> str:
+    """RGB JPEG capped at LADO_MAXIMO_IMAGEN px, returned as base64."""
+    foto = img.convert("RGB")
+    if max(foto.size) > LADO_MAXIMO_IMAGEN:
+        foto.thumbnail((LADO_MAXIMO_IMAGEN, LADO_MAXIMO_IMAGEN), Image.LANCZOS)
+    buffer = BytesIO()
+    foto.save(buffer, format="JPEG", quality=85)
+    return base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+
 def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
     """Ask the model for a structured sighting and validate it before pricing.
 
@@ -387,15 +418,8 @@ def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
     prompt = PROMPT_RECONOCIMIENTO
     
     if es_imagen:
-        buffer = BytesIO()
-        contenido.convert("RGB").save(buffer, format="JPEG", quality=85)
-        img_b64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
-        modelos_candidatos = [
-            ("google/gemma-4-26b-a4b-it:free", True),
-            ("google/gemma-4-31b-it:free", True),
-            ("qwen/qwen3-vl-32b-instruct:free", False),
-            ("openrouter/free", False)
-        ]
+        img_b64 = _preparar_imagen(contenido)
+        modelos_candidatos = MODELOS_IMAGEN
         messages = [
             {
                 "role": "user",
@@ -406,13 +430,7 @@ def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
             }
         ]
     else:
-        modelos_candidatos = [
-            ("meta-llama/llama-3.3-70b-instruct:free", False),
-            ("mistralai/mistral-small-3.1-24b-instruct:free", False),
-            ("google/gemma-4-26b-a4b-it:free", True),
-            ("qwen/qwen3-32b:free", False),
-            ("openrouter/free", False)
-        ]
+        modelos_candidatos = MODELOS_TEXTO
         messages = [
             {"role": "system", "content": "Devuelve únicamente un objeto JSON válido sin explicaciones."},
             {"role": "user", "content": f"{prompt}\nCarta consultada: {contenido}"}
@@ -438,6 +456,7 @@ def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
 
             payload = extraer_json(texto)
             if payload is None:
+                print(f"[identificar] {modelo}: sin JSON en la respuesta -> {texto[:160]!r}", flush=True)
                 ultimo_error = ValueError("No se pudo interpretar el formato de la carta.")
                 continue
 
@@ -445,10 +464,18 @@ def identificar_carta(contenido, es_imagen=False) -> Reconocimiento:
             if nombre_usable(recon.nombre):
                 return recon
             # Structured but nameless (or a schema echo): try the next model.
+            print(f"[identificar] {modelo}: JSON sin nombre usable -> {texto[:160]!r}", flush=True)
             ultimo_error = ReconocimientoInvalido("el modelo no devolvio un nombre de carta")
         except Exception as e:
+            print(f"[identificar] {modelo}: {type(e).__name__}: {e}", flush=True)
             ultimo_error = e
             continue
+
+    print(
+        f"[identificar] sin resultado tras {len(modelos_candidatos)} modelos "
+        f"(imagen={es_imagen}): {type(ultimo_error).__name__}: {ultimo_error}",
+        flush=True,
+    )
 
     # No model produced a usable sighting. For text queries the user's own
     # words are still searchable; for photos there is nothing to fall back to.
@@ -675,12 +702,14 @@ async def manejar_mensaje(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         respuesta = consultar_precios(info)
         await msg_espera.edit_text(respuesta, parse_mode="Markdown", disable_web_page_preview=True)
-    except Exception:
+    except Exception as exc:
+        print(f"[bot] fallo al atender el mensaje: {type(exc).__name__}: {exc}", flush=True)
         mensaje_error = (
             "⚠️ *No pude identificar la carta en este intento.*\n\n"
             "💡 *Consejos para lograrlo:*\n"
             "• Si enviaste una foto, asegúrate de que tenga buena luz, sin reflejos sobre el nombre o el número inferior.\n"
-            "• Si escribiste el nombre, prueba agregando el código de colección _(ej: Pikachu 58/102)_."
+            "• Si escribiste el nombre, prueba agregando el código de colección _(ej: Pikachu 58/102)_.\n\n"
+            "🔁 _Si el problema sigue, el servicio de reconocimiento puede estar saturado: intenta de nuevo en unos minutos._"
         )
         await msg_espera.edit_text(mensaje_error, parse_mode="Markdown")
 
